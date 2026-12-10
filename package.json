@@ -1,0 +1,1 @@
+{"description":"Telegram bot that watches new Solana token launches and explains them in plain words","engines":{"node":">=22.6"},"license":"MIT","name":"radar-bot","scripts":{"smoke":"node test/smoke.ts","start":"node src/main.ts","test":"node --test test/score.test.ts"},"type":"module","version":"0.1.0"}
