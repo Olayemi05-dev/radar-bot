@@ -165,7 +165,7 @@ export function scoreToken(facts: PairFacts): TokenScore {
   return { score, verdict, parts, reasons: plainReasons(facts, parts) };
 }
 
-/** The 2-4 plain-words reasons for a score: the weakest signals first. */
+/** The 2-4 reasons for a score, in the bot's voice: fuller sentences, a confident analyst tone. */
 export function plainReasons(facts: PairFacts, parts: SubScore[]): string[] {
   const byName = new Map(parts.map((p) => [p.name, p]));
   const reasons: string[] = [];
@@ -177,38 +177,42 @@ export function plainReasons(facts: PairFacts, parts: SubScore[]): string[] {
   const fdv = byName.get('fdv vs liquidity')!;
 
   if (facts.liquidityUsd < 10_000) {
-    reasons.push('Very little money in the pool — one trade can swing the price hard.');
+    reasons.push('Very little money in the pool — even a modest trade can push the price around hard.');
   } else if (liq.points < liq.max * 0.5) {
-    reasons.push('The pool is thin — not much money backing the price.');
+    reasons.push('The pool is thin, so there’s not much money actually backing the price.');
   }
   if (facts.pairAgeDays !== null && facts.pairAgeDays < 7) {
-    reasons.push(`This pair is only ${facts.pairAgeDays} day${facts.pairAgeDays === 1 ? '' : 's'} old — brand new, nothing proven yet.`);
+    reasons.push(
+      `This pair is only ${facts.pairAgeDays} day${facts.pairAgeDays === 1 ? '' : 's'} old — brand new, with nothing proven yet. New pairs can look exciting and still go wrong fast.`,
+    );
   }
   if (facts.volume24h < 1_000) {
-    reasons.push('Almost nobody traded it in the last day.');
+    reasons.push('Almost nobody traded it in the last day — barely any interest, and barely any way out if you buy in.');
   } else if (vol.points < vol.max * 0.5) {
-    reasons.push('Trading is quiet — few people buying or selling.');
+    reasons.push('Trading is quiet right now — few buyers, few sellers, and not much happening either way.');
   }
   if (facts.priceChange24h !== null && Math.abs(facts.priceChange24h) >= 50) {
-    reasons.push(`Price moved ${facts.priceChange24h >= 0 ? '+' : ''}${Math.round(facts.priceChange24h)}% in 24h — a wild swing, not steady.`);
+    reasons.push(
+      `The price moved ${facts.priceChange24h >= 0 ? '+' : ''}${Math.round(facts.priceChange24h)}% in a single day. That’s a wild swing, not a steady climb — expect more of the same.`,
+    );
   } else if (price.points < price.max * 0.5) {
-    reasons.push('The price has been moving fast — expect more swings.');
+    reasons.push('The price has been moving fast lately, and tokens that move this quickly rarely settle down on their own.');
   }
   const totalTrades = facts.buys24h + facts.sells24h;
   if (totalTrades > 0) {
     const sellShare = facts.sells24h / totalTrades;
-    if (sellShare >= 0.7) reasons.push('Far more people sold than bought in the last day.');
-    else if (bal.points < bal.max * 0.5) reasons.push('Buying and selling are lopsided right now.');
+    if (sellShare >= 0.7) reasons.push('Far more people sold than bought in the last day — the crowd is heading for the exit.');
+    else if (bal.points < bal.max * 0.5) reasons.push('Buying and selling are lopsided right now — one side is doing most of the work.');
   }
   if (facts.fdv !== null && facts.liquidityUsd > 0 && facts.fdv / facts.liquidityUsd >= 50) {
-    reasons.push("The token's total value is far bigger than the money backing it — the price is easy to push around.");
+    reasons.push("The token's total value towers over the money actually backing it, so the price can be pushed around with very little effort.");
   } else if (fdv.points < fdv.max * 0.5) {
-    reasons.push('Its total value is high compared with the money in the pool.');
+    reasons.push('Its total value runs high compared with the money sitting in the pool.');
   }
   if (reasons.length === 0) {
-    reasons.push('Decent liquidity, steady trading, and nothing in the data looks wild.');
+    reasons.push('The picture is healthy: decent liquidity, steady trading, and nothing in the data looks wild.');
     if (facts.pairAgeDays !== null && facts.pairAgeDays >= 30) {
-      reasons.push(`The pair has been around ${facts.pairAgeDays} days, which counts for something.`);
+      reasons.push(`The pair has been around ${facts.pairAgeDays} days now, and that kind of staying power counts for something.`);
     }
   }
   // Reasons are added in signal order (liquidity, age, volume, price, balance,
