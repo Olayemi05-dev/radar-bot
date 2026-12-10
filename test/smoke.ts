@@ -9,6 +9,9 @@ import { checkMessage } from '../src/verdict.ts';
 const TOKENS = [
   { label: 'BONK', mint: 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263' },
   { label: 'Wrapped SOL', mint: 'So11111111111111111111111111111111111111112' },
+  // TWO (TwoStrangers): a mint, and the same token reached via its pair address.
+  { label: 'TWO (mint)', mint: '7jHGjfwer6d7eMjvPuHJdxpRxsQk7TDZ7BxVyHEFpump' },
+  { label: 'TWO (pair address)', mint: 'HdngvFTYVLFETcmv5ND3G3upH4yNR5r6NLyFUJtYD5mo' },
 ];
 
 const dex = new DexscreenerClient();
