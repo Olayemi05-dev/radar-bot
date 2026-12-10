@@ -1,2 +1,6 @@
 .env
 node_modules/
+# Private local files — never committed. stats.json is the owner's private
+# check counter; bot.log is the live log. Neither leaves this machine.
+stats.json
+bot.log
