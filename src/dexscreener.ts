@@ -4,16 +4,19 @@
 //   GET https://api.dexscreener.com/latest/dex/tokens/<mint>
 //       every pair that trades a token, across chains; we keep the Solana ones.
 //   GET https://api.dexscreener.com/latest/dex/pairs/solana/<pairAddress>
-//       one pair, used by the watch poller when it already knows the pair.
+//       one pair. Used when a pasted address turns out to be a pair address
+//       rather than a mint — the pair's base token is the mint to check.
 //
 // Rate limits: Dexscreener's public API allows about 300 requests a minute.
-// The bot stays far under that: responses are cached for 60 seconds per mint,
+// The bot stays far under that: responses are cached for 60 seconds per input,
 // and requests are spaced at least 300 ms apart. A cache hit never touches
 // the network.
 //
-// What Dexscreener does NOT tell us: who holds the token, and whether the
-// mint or freeze authority is still live. Those need on-chain data and are
-// out of scope for this version — the score and the README say so plainly.
+// What Dexscreener does NOT tell us: who holds the token, whether the
+// mint or freeze authority is still live, or a token's all-time high and
+// launch market cap — ATH and Launch MC are not in the public API at all,
+// so the bot never shows them and never invents them. The score and the
+// README say so plainly.
 
 const API_BASE = 'https://api.dexscreener.com';
 const CACHE_TTL_MS = 60_000;
@@ -28,13 +31,17 @@ export interface DexPair {
   baseToken: { address: string; name: string; symbol: string };
   quoteToken: { address: string; name: string; symbol: string };
   priceUsd?: string;
-  txns?: { h24?: { buys: number; sells: number } };
-  volume?: { h24?: number };
-  priceChange?: { h24?: number };
+  txns?: { m5?: { buys: number; sells: number }; h1?: { buys: number; sells: number }; h6?: { buys: number; sells: number }; h24?: { buys: number; sells: number } };
+  volume?: { m5?: number; h1?: number; h6?: number; h24?: number };
+  priceChange?: { m5?: number; h1?: number; h6?: number; h24?: number };
   liquidity?: { usd?: number };
   fdv?: number;
   marketCap?: number;
   pairCreatedAt?: number;
+  info?: {
+    websites?: { url: string; label?: string }[];
+    socials?: { type: string; url: string }[];
+  };
 }
 
 interface TokensResponse {
@@ -53,15 +60,27 @@ export interface PairFacts {
   url: string;
   tokenName: string;
   tokenSymbol: string;
+  tokenMint: string;
   priceUsd: number | null;
   liquidityUsd: number;
   volume24h: number;
+  volume6h: number | null;
+  volume1h: number | null;
+  volume5m: number | null;
   priceChange24h: number | null;
+  priceChange6h: number | null;
+  priceChange1h: number | null;
   buys24h: number;
   sells24h: number;
   fdv: number | null;
   marketCap: number | null;
   pairAgeDays: number | null;
+  /** Milliseconds since epoch, from pairCreatedAt; null when Dexscreener omits it. */
+  pairCreatedAtMs: number | null;
+  /** First website Dexscreener lists for the token, or null. */
+  websiteUrl: string | null;
+  /** The token's X (Twitter) link from Dexscreener's socials, or null. */
+  twitterUrl: string | null;
 }
 
 const DAY_MS = 86_400_000;
@@ -70,23 +89,45 @@ function num(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
 
+/** A finite number, or null when the field is missing or not a number. Never invented. */
+function numOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/** The token's X (Twitter) link from a pair's info.socials, or null. */
+export function twitterFromSocials(socials: { type: string; url: string }[] | undefined): string | null {
+  if (!Array.isArray(socials)) return null;
+  for (const s of socials) {
+    if (typeof s?.url !== 'string' || s.url === '') continue;
+    if (s.type === 'twitter' || /^(https?:\/\/)?(www\.)?(twitter\.com|x\.com)\//i.test(s.url)) {
+      return s.url;
+    }
+  }
+  return null;
+}
+
 /** Reduce a raw pair to the facts the scorer reads. Missing numbers become null or 0, never invented. */
 export function pairFacts(pair: DexPair, nowMs: number = Date.now()): PairFacts {
   const priceUsd = pair.priceUsd !== undefined ? Number.parseFloat(pair.priceUsd) : Number.NaN;
   const createdAt = pair.pairCreatedAt;
+  const websites = Array.isArray(pair.info?.websites) ? pair.info!.websites! : [];
+  const firstWebsite = websites.find((w) => typeof w?.url === 'string' && w.url !== '');
   return {
     pairAddress: pair.pairAddress,
     dexId: pair.dexId,
     url: pair.url,
     tokenName: pair.baseToken.name,
     tokenSymbol: pair.baseToken.symbol,
+    tokenMint: pair.baseToken.address,
     priceUsd: Number.isFinite(priceUsd) ? priceUsd : null,
     liquidityUsd: num(pair.liquidity?.usd, 0),
     volume24h: num(pair.volume?.h24, 0),
-    priceChange24h:
-      typeof pair.priceChange?.h24 === 'number' && Number.isFinite(pair.priceChange.h24)
-        ? pair.priceChange.h24
-        : null,
+    volume6h: numOrNull(pair.volume?.h6),
+    volume1h: numOrNull(pair.volume?.h1),
+    volume5m: numOrNull(pair.volume?.m5),
+    priceChange24h: numOrNull(pair.priceChange?.h24),
+    priceChange6h: numOrNull(pair.priceChange?.h6),
+    priceChange1h: numOrNull(pair.priceChange?.h1),
     buys24h: num(pair.txns?.h24?.buys, 0),
     sells24h: num(pair.txns?.h24?.sells, 0),
     fdv: typeof pair.fdv === 'number' && Number.isFinite(pair.fdv) ? pair.fdv : null,
@@ -95,12 +136,33 @@ export function pairFacts(pair: DexPair, nowMs: number = Date.now()): PairFacts 
       typeof createdAt === 'number' && Number.isFinite(createdAt)
         ? Math.max(0, Math.floor((nowMs - createdAt) / DAY_MS))
         : null,
+    pairCreatedAtMs: typeof createdAt === 'number' && Number.isFinite(createdAt) ? createdAt : null,
+    websiteUrl: firstWebsite !== undefined ? firstWebsite.url : null,
+    twitterUrl: twitterFromSocials(pair.info?.socials),
   };
 }
 
-/** A Solana mint address: base58, 32 to 44 characters. */
+/** A Solana mint or pair address: base58, 32 to 44 characters. The two look identical. */
 export function isMintAddress(text: string): boolean {
   return /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(text.trim());
+}
+
+/**
+ * Parse a Dexscreener pair URL: https://dexscreener.com/<chain>/<pairAddress>.
+ * Tolerates http, a trailing slash, and a query string or fragment.
+ * Returns null when the text is not a Dexscreener URL.
+ */
+export function parseDexscreenerUrl(text: string): { chain: string; address: string } | null {
+  const match = text
+    .trim()
+    .match(/^https?:\/\/dexscreener\.com\/([^/?#\s]+)\/([^/?#\s]+)\/?(?:[?#].*)?$/i);
+  if (match === null) return null;
+  const chain = match[1]!.toLowerCase();
+  const address = match[2]!;
+  // A Solana address (base58) or an EVM address (0x + 40 hex) — either is a
+  // real Dexscreener pair address. Anything else is not a link to a pair.
+  if (!isMintAddress(address) && !/^0x[0-9a-fA-F]{40}$/.test(address)) return null;
+  return { chain, address };
 }
 
 export class DexscreenerError extends Error {
@@ -147,26 +209,42 @@ export class DexscreenerClient {
   }
 
   /**
-   * The best Solana pair for a mint: the one with the most liquidity.
-   * Returns null when Dexscreener knows no Solana pair for the mint.
-   * Results are cached for 60 seconds per mint.
+   * The best Solana pair for an address: the one with the most liquidity.
+   * A mint and a pair address look identical, so this tries the address as
+   * a mint first (every pair that trades the token), and when Dexscreener
+   * knows no pair for it as a mint, tries it as a pair address and scores
+   * that pair's base token instead. Returns null when neither works.
+   * Results are cached for 60 seconds per input.
    */
-  async bestSolanaPair(mint: string): Promise<PairFacts | null> {
-    const key = mint.trim();
+  async bestSolanaPair(address: string): Promise<PairFacts | null> {
+    const key = address.trim();
     const hit = this.cache.get(key);
     if (hit !== undefined && Date.now() - hit.at < CACHE_TTL_MS) return hit.facts;
 
     const data = await this.getJson(`${API_BASE}/latest/dex/tokens/${encodeURIComponent(key)}`);
-    if (!isRecord(data) || !Array.isArray(data.pairs)) {
+    if (!isRecord(data) || (data.pairs !== null && !Array.isArray(data.pairs))) {
       throw new DexscreenerError('Dexscreener answered in a shape this bot does not understand');
     }
-    const pairs = (data.pairs as DexPair[]).filter((p) => p.chainId === 'solana');
-    if (pairs.length === 0) {
+    // Dexscreener returns pairs: null (not []) when it knows nothing.
+    const pairs = ((data.pairs as DexPair[] | null) ?? []).filter((p) => p.chainId === 'solana');
+    if (pairs.length > 0) {
+      pairs.sort((a, b) => num(b.liquidity?.usd, 0) - num(a.liquidity?.usd, 0));
+      const facts = pairFacts(pairs[0]!);
+      this.cache.set(key, { at: Date.now(), facts });
+      return facts;
+    }
+
+    // Not a mint (or a mint with no Solana pair yet) — maybe a pair address.
+    const pairData = await this.getJson(`${API_BASE}/latest/dex/pairs/solana/${encodeURIComponent(key)}`);
+    if (!isRecord(pairData) || (pairData.pairs !== null && !Array.isArray(pairData.pairs))) {
+      throw new DexscreenerError('Dexscreener answered in a shape this bot does not understand');
+    }
+    const pairList = (pairData.pairs as DexPair[] | null) ?? [];
+    if (pairList.length === 0 || pairList[0]!.chainId !== 'solana') {
       this.cache.set(key, { at: Date.now(), facts: null });
       return null;
     }
-    pairs.sort((a, b) => num(b.liquidity?.usd, 0) - num(a.liquidity?.usd, 0));
-    const facts = pairFacts(pairs[0]!);
+    const facts = pairFacts(pairList[0]!);
     this.cache.set(key, { at: Date.now(), facts });
     return facts;
   }
