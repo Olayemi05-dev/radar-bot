@@ -132,6 +132,11 @@ describe('checkMessage', () => {
     const f = facts();
     const text = checkMessage(f, scoreToken(f));
     assert.ok(text.includes('Looks solid'));
+    assert.ok(text.includes('My score:'));
+    assert.ok(text.includes('nothing here gives me a serious reason to worry'));
+    assert.ok(text.includes('Why I say that:'));
+    assert.ok(text.includes('The picture is healthy'));
+    assert.ok(text.includes('The numbers behind the score:'));
     assert.ok(text.includes('Liquidity:'));
     assert.ok(text.includes('24h volume:'));
     assert.ok(text.includes('Pair age:'));
@@ -145,6 +150,7 @@ describe('checkMessage', () => {
     const f = facts({ liquidityUsd: 800, volume24h: 120, priceChange24h: 340, pairAgeDays: 0 });
     const text = checkMessage(f, scoreToken(f));
     assert.ok(text.includes('High risk'));
+    assert.ok(text.includes('tread very carefully'));
   });
 });
 
@@ -153,6 +159,7 @@ describe('tradesLine', () => {
     const line = tradesLine(facts({ buys24h: 1240, sells24h: 890 }));
     assert.ok(line.includes('1,240 buys vs 890 sells'));
     assert.ok(line.includes('more people buying than selling'));
+    assert.ok(line.includes('backing them up'));
   });
 
   it('warns plainly when sells dominate', () => {
@@ -160,17 +167,20 @@ describe('tradesLine', () => {
     assert.ok(line.includes('890 buys vs 1,240 sells'));
     assert.ok(line.includes('more people selling than buying'));
     assert.ok(line.includes('worth a careful look'));
+    assert.ok(line.includes('before you put any money in'));
   });
 
   it('says roughly even when buys and sells are close', () => {
     const line = tradesLine(facts({ buys24h: 500, sells24h: 450 }));
     assert.ok(line.includes('500 buys vs 450 sells'));
     assert.ok(line.includes('roughly even'));
+    assert.ok(line.includes("hasn't really picked a side"));
   });
 
   it('says no trades when Dexscreener sees none', () => {
     const line = tradesLine(facts({ buys24h: 0, sells24h: 0 }));
     assert.ok(line.includes('none that Dexscreener can see'));
+    assert.ok(line.includes('quiet to the point of silence'));
   });
 
   it('appears in every check reply', () => {
