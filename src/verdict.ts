@@ -4,8 +4,9 @@
 // sentences, a confident analyst tone, clean transitions. Still readable
 // on a phone: no walls of text, and the /check reply stays well under
 // Telegram's 4096-character cap. Numbers use commas. The honest limit is
-// stated every time — the score reads Dexscreener pair data only, and does
-// not check who holds the token or whether mint/freeze authority is live.
+// stated every time — the score reads Dexscreener pair data only, while
+// the safety block reads RugCheck and Jupiter. What the bot cannot see
+// (a token's all-time high, its launch market cap) is never guessed.
 
 import type { PairFacts } from './dexscreener.ts';
 import { SCORE_MODEL, type TokenScore } from './score.ts';
@@ -56,7 +57,7 @@ export const HELP_TEXT = [
   '',
   'How I score: I read the token’s biggest Solana pool on Dexscreener — the money in the pool, how much changed hands in the last day, how old the pair is, how the price moved, who was buying and who was selling, and how the token’s total value stacks up against its liquidity — and turn all of that into a score out of 100. 70 and above looks solid, 45–69 means be careful, and under 45 is high risk.',
   '',
-  "What I can't see: who holds the token, or whether the mint and freeze authority are still live — that takes on-chain data I don't have yet. Dexscreener also doesn't publish a token's all-time high or its launch market cap, so you won't see those two in my report — I never guess a number I don't have. A good score is a good sign, never a promise. Always check for yourself before you buy anything.",
+  'Every report also carries a safety check from RugCheck — a risk score out of 100, whether the mint and freeze authority are still live, who the biggest holder is, and how much of the liquidity is locked — plus a second price from Jupiter, so one pool’s price is never the only word on it. Dexscreener still doesn’t publish a token’s all-time high or its launch market cap, so you won’t see those two in my report — I never guess a number I don’t have. A good score is a good sign, never a promise. Always check for yourself before you buy anything.',
 ].join('\n');
 
 /** A line on what people actually did with the coin in the last 24h. */
@@ -111,8 +112,113 @@ export function socialsLines(facts: PairFacts): string[] {
   return lines;
 }
 
-/** The full /check reply for one token: verdict, reasons, numbers, link. */
-export function checkMessage(facts: PairFacts, result: TokenScore): string {
+/** The safety data a check reply carries, built by the handler from RugCheck + Jupiter. */
+export interface SafetyExtras {
+  /** 'ok' = RugCheck reported; 'not-found' = RugCheck has never seen the token; 'error' = RugCheck didn't answer. */
+  rugState: 'ok' | 'not-found' | 'error';
+  /** RugCheck score_normalised, the 0-100 risk gauge. Null when the report omits it. */
+  riskScore: number | null;
+  /** Names of the risks RugCheck flagged, biggest first. */
+  riskNames: string[];
+  /** True when any flagged risk is danger-level, not just a warning. */
+  riskDanger: boolean;
+  /** Mint authority: true = still live, false = revoked, null = report doesn't say. */
+  mintAuthorityLive: boolean | null;
+  /** Freeze authority: true = still live, false = revoked, null = report doesn't say. */
+  freezeAuthorityLive: boolean | null;
+  /** Share of supply the single biggest holder owns, in per cent. */
+  topHolderPct: number | null;
+  /** Total holder count, when RugCheck reports it. */
+  holders: number | null;
+  /** Liquidity-locked percentage for the checked pair's own market. Null when not listed. */
+  lpLockedPct: number | null;
+  /** The DEX of the checked pair, for the liquidity clause. */
+  dexLabel: string;
+  /** Jupiter's live price, or null when Jupiter lists no price for the token. */
+  jupiterPrice: number | null;
+  /** True when Jupiter didn't answer at all. */
+  jupiterError: boolean;
+  /** Jupiter vs the shown pair's price: true = they agree, false = they don't, null = no comparison possible. */
+  priceAgrees: boolean | null;
+  /** True when the shown pair was picked because the biggest pool's price disagreed with Jupiter. */
+  priceFallback: boolean;
+}
+
+/** A small price as "$0.00141" — full decimals for cheap tokens, two for dear ones. */
+function fmtPrice(p: number): string {
+  if (p >= 1) return `$${p.toFixed(2)}`;
+  if (p >= 0.01) return `$${p.toFixed(4)}`;
+  return `$${Number(p.toPrecision(3))}`;
+}
+
+/** The "Safety check:" block: RugCheck risk read + Jupiter second price, in the bot's voice. */
+export function safetyLines(extras: SafetyExtras): string[] {
+  const lines: string[] = [];
+  if (extras.rugState === 'error') {
+    lines.push(
+      "🔒 Safety check: the risk check didn't answer this time — the numbers above are Dexscreener only, so check the holders yourself before you buy.",
+    );
+  } else if (extras.rugState === 'not-found') {
+    lines.push(
+      "🔒 Safety check: RugCheck has no report for this token yet, so I can't tell you who holds it or whether the mint authority is live.",
+    );
+  } else {
+    const bits: string[] = [];
+    if (extras.riskScore !== null) {
+      const riskWord =
+        extras.riskNames.length === 0
+          ? 'no red flags'
+          : extras.riskNames.length === 1
+            ? extras.riskDanger
+              ? `one red flag (${extras.riskNames[0]})`
+              : `one warning (${extras.riskNames[0]})`
+            : `${extras.riskNames.length} warnings (${extras.riskNames.slice(0, 2).join(', ')})`;
+      bits.push(`risk ${extras.riskScore}/100 — ${riskWord}`);
+    }
+    if (extras.mintAuthorityLive === false && extras.freezeAuthorityLive === false) {
+      bits.push('Mint and freeze authority are both gone, so no one can mint more or freeze your tokens.');
+    } else {
+      if (extras.mintAuthorityLive === true) {
+        bits.push('Mint authority is still live — new tokens can be minted.');
+      }
+      if (extras.freezeAuthorityLive === true) {
+        bits.push('Freeze authority is still live — tokens can be frozen.');
+      }
+    }
+    if (extras.topHolderPct !== null) {
+      const holdersBit =
+        extras.holders !== null ? ` across ${extras.holders.toLocaleString('en-US')} holders` : '';
+      bits.push(`Biggest holder owns ${extras.topHolderPct.toFixed(1)}% of supply${holdersBit}.`);
+    }
+    if (extras.lpLockedPct !== null) {
+      bits.push(`The ${extras.dexLabel} liquidity is ~${Math.round(extras.lpLockedPct)}% locked.`);
+    }
+    lines.push(
+      bits.length > 0
+        ? `🔒 Safety check (RugCheck): ${bits.join(' ')}`
+        : '🔒 Safety check (RugCheck): the report came back, but with nothing I can read — take that as a reason to look closer yourself.',
+    );
+  }
+  if (extras.jupiterPrice !== null) {
+    if (extras.priceAgrees === true) {
+      lines.push(`💲 Second price (Jupiter): ${fmtPrice(extras.jupiterPrice)} — matches Dexscreener, so the price you're seeing is solid.`);
+    } else if (extras.priceAgrees === false) {
+      lines.push(
+        extras.priceFallback
+          ? `💲 Second price (Jupiter): ${fmtPrice(extras.jupiterPrice)} — that didn't match the biggest pool's price, so I used the biggest pool priced in SOL instead.`
+          : `💲 Second price (Jupiter): ${fmtPrice(extras.jupiterPrice)} — that doesn't line up with Dexscreener's price, so treat the price with a bit of caution.`,
+      );
+    } else {
+      lines.push(`💲 Second price (Jupiter): ${fmtPrice(extras.jupiterPrice)}.`);
+    }
+  } else if (extras.jupiterError) {
+    lines.push("💲 Second price (Jupiter): didn't answer this time.");
+  }
+  return lines;
+}
+
+/** The full /check reply for one token: verdict, reasons, numbers, safety check, link. */
+export function checkMessage(facts: PairFacts, result: TokenScore, extras?: SafetyExtras): string {
   const lines: string[] = [];
   lines.push(`${VERDICT_LINE[result.verdict]}: ${facts.tokenName} (${facts.tokenSymbol})`);
   lines.push(`My score: ${result.score} out of 100`);
@@ -137,13 +243,19 @@ export function checkMessage(facts: PairFacts, result: TokenScore): string {
   if (facts.priceUsd !== null) lines.push(`💲 Price: $${facts.priceUsd}`);
   if (facts.marketCap !== null) lines.push(`🏷️ Market cap: ${usd(facts.marketCap)}`);
   lines.push(tradesLine(facts));
+  if (extras !== undefined) {
+    lines.push('');
+    for (const line of safetyLines(extras)) lines.push(line);
+  }
   lines.push('');
   for (const line of socialsLines(facts)) lines.push(line);
   lines.push('');
   lines.push(`🔗 ${facts.url}`);
   lines.push('');
   lines.push(
-    'This is not financial advice — just one read of the pool data. I only see what Dexscreener shows me, and I don’t check who holds the token or whether the mint authority is still live. Always do your own checking before you buy anything.',
+    extras !== undefined
+      ? 'This is not financial advice — just one read of the market, the safety check and a second price. A good score is a good sign, never a promise. Always do your own checking before you buy anything.'
+      : 'This is not financial advice — just one read of the pool data. I only see what Dexscreener shows me, and I don’t check who holds the token or whether the mint authority is still live. Always do your own checking before you buy anything.',
   );
   const text = lines.join('\n');
   return text.length > 4000 ? `${text.slice(0, 3997)}...` : text;
