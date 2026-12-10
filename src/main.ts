@@ -23,6 +23,8 @@
 import { readConfig } from './config.ts';
 import { DexscreenerClient } from './dexscreener.ts';
 import { handleUpdate } from './handler.ts';
+import { JupiterClient } from './jupiter.ts';
+import { RugCheckClient } from './rugcheck.ts';
 import { TelegramClient, type TelegramUpdate } from './telegram.ts';
 import { startWatch } from './watch.ts';
 
@@ -33,6 +35,8 @@ async function main(): Promise<void> {
   const config = readConfig();
   const tg = new TelegramClient(config.botToken);
   const dex = new DexscreenerClient();
+  const rug = new RugCheckClient();
+  const jup = new JupiterClient();
 
   const me = await tg.getMe();
   console.log(`radar-bot: connected as @${me.username ?? 'unknown'} (id ${me.id})`);
@@ -69,7 +73,7 @@ async function main(): Promise<void> {
     for (const update of updates) {
       offset = Math.max(offset, update.update_id + 1);
       try {
-        await handleUpdate(update, tg, dex);
+        await handleUpdate(update, tg, dex, undefined, rug, jup);
       } catch (err) {
         console.error(`radar-bot: update ${update.update_id} failed: ${err instanceof Error ? err.message : String(err)}`);
       }
