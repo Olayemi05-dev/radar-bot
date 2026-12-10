@@ -4,9 +4,16 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { isMintAddress, type PairFacts } from '../src/dexscreener.ts';
+import {
+  DexscreenerClient,
+  isMintAddress,
+  pairFacts,
+  parseDexscreenerUrl,
+  type DexPair,
+  type PairFacts,
+} from '../src/dexscreener.ts';
 import { scoreToken, verdictFor } from '../src/score.ts';
-import { checkMessage, tradesLine } from '../src/verdict.ts';
+import { checkMessage, nonSolanaMessage, notFoundMessage, socialsLines, tradesLine } from '../src/verdict.ts';
 
 function facts(over: Partial<PairFacts> = {}): PairFacts {
   return {
@@ -15,15 +22,48 @@ function facts(over: Partial<PairFacts> = {}): PairFacts {
     url: 'https://dexscreener.com/solana/pair',
     tokenName: 'Test Token',
     tokenSymbol: 'TEST',
+    tokenMint: 'TestMintAddress11111111111111111111111111',
     priceUsd: 1.0,
     liquidityUsd: 1_000_000,
     volume24h: 500_000,
+    volume6h: 120_000,
+    volume1h: 25_000,
+    volume5m: 1_200,
     priceChange24h: 2.5,
+    priceChange6h: 1.1,
+    priceChange1h: -0.4,
     buys24h: 500,
     sells24h: 450,
     fdv: 5_000_000,
     marketCap: 5_000_000,
     pairAgeDays: 120,
+    pairCreatedAtMs: Date.UTC(2026, 7, 12),
+    websiteUrl: 'https://example.com',
+    twitterUrl: 'https://x.com/testtoken',
+    ...over,
+  };
+}
+
+function dexPair(over: Partial<DexPair> = {}): DexPair {
+  return {
+    chainId: 'solana',
+    dexId: 'raydium',
+    url: 'https://dexscreener.com/solana/pair',
+    pairAddress: 'PairAddress11111111111111111111111111',
+    baseToken: { address: 'MintAddress111111111111111111111111111', name: 'Test Token', symbol: 'TEST' },
+    quoteToken: { address: 'So11111111111111111111111111111111111111112', name: 'Wrapped SOL', symbol: 'SOL' },
+    priceUsd: '1.0',
+    txns: { h24: { buys: 500, sells: 450 } },
+    volume: { h24: 500_000, h6: 120_000, h1: 25_000, m5: 1_200 },
+    priceChange: { h24: 2.5, h6: 1.1, h1: -0.4 },
+    liquidity: { usd: 1_000_000 },
+    fdv: 5_000_000,
+    marketCap: 5_000_000,
+    pairCreatedAt: Date.UTC(2026, 7, 12),
+    info: {
+      websites: [{ url: 'https://example.com', label: 'Website' }],
+      socials: [{ type: 'twitter', url: 'https://x.com/testtoken' }],
+    },
     ...over,
   };
 }
@@ -138,12 +178,38 @@ describe('checkMessage', () => {
     assert.ok(text.includes('The picture is healthy'));
     assert.ok(text.includes('The numbers behind the score:'));
     assert.ok(text.includes('Liquidity:'));
-    assert.ok(text.includes('24h volume:'));
-    assert.ok(text.includes('Pair age:'));
+    assert.ok(text.includes('Volume — 24h: $500,000 · 6h: $120,000 · 1h: $25,000 · 5m: $1,200'));
+    assert.ok(text.includes('Price change — 24h: +2.5% · 6h: +1.1% · 1h: -0.4%'));
+    assert.ok(text.includes('Token age: 120 days (created 12 Aug 2026)'));
     assert.ok(text.includes('Trades in the last 24h:'));
+    assert.ok(text.includes('X (Twitter): https://x.com/testtoken'));
+    assert.ok(text.includes('Website: https://example.com'));
     assert.ok(text.includes('dexscreener.com'));
     assert.ok(text.includes('not financial advice'));
     assert.ok(text.length <= 4096);
+  });
+
+  it('shows a dash for volume and price windows Dexscreener omits, and says so for socials', () => {
+    const f = facts({
+      volume6h: null,
+      volume1h: null,
+      volume5m: null,
+      priceChange6h: null,
+      priceChange1h: null,
+      twitterUrl: null,
+      websiteUrl: null,
+    });
+    const text = checkMessage(f, scoreToken(f));
+    assert.ok(text.includes('Volume — 24h: $500,000 · 6h: — · 1h: — · 5m: —'));
+    assert.ok(text.includes('Price change — 24h: +2.5% · 6h: — · 1h: —'));
+    assert.ok(text.includes('X (Twitter): no link listed on Dexscreener'));
+    assert.ok(!text.includes('Website:'));
+  });
+
+  it('says token age unknown when Dexscreener omits the creation date', () => {
+    const f = facts({ pairAgeDays: null, pairCreatedAtMs: null });
+    const text = checkMessage(f, scoreToken(f));
+    assert.ok(text.includes('Token age: unknown'));
   });
 
   it('says high risk for the risky fixture', () => {
@@ -151,6 +217,154 @@ describe('checkMessage', () => {
     const text = checkMessage(f, scoreToken(f));
     assert.ok(text.includes('High risk'));
     assert.ok(text.includes('tread very carefully'));
+  });
+});
+
+describe('socialsLines', () => {
+  it('links X and the website when Dexscreener lists them', () => {
+    const lines = socialsLines(facts());
+    assert.deepEqual(lines, ['🐦 X (Twitter): https://x.com/testtoken', '🌐 Website: https://example.com']);
+  });
+  it('says plainly when no X link is listed', () => {
+    const lines = socialsLines(facts({ twitterUrl: null, websiteUrl: null }));
+    assert.equal(lines.length, 1);
+    assert.ok(lines[0]!.includes('no link listed on Dexscreener'));
+  });
+});
+
+describe('notFoundMessage and nonSolanaMessage', () => {
+  it('tells the user what inputs the bot accepts', () => {
+    const text = notFoundMessage('SomeAddress11111111111111111111111111');
+    assert.ok(text.includes('mint address'));
+    assert.ok(text.includes('pair address'));
+    assert.ok(text.includes('Dexscreener link'));
+  });
+  it('says plainly when a link is for another chain', () => {
+    const text = nonSolanaMessage('pulsechain');
+    assert.ok(text.includes('on pulsechain'));
+    assert.ok(text.includes('only check Solana'));
+  });
+});
+
+describe('parseDexscreenerUrl', () => {
+  it('parses a Solana pair link', () => {
+    assert.deepEqual(parseDexscreenerUrl('https://dexscreener.com/solana/HdngvFTYVLFETcmv5ND3G3upH4yNR5r6NLyFUJtYD5mo'), {
+      chain: 'solana',
+      address: 'HdngvFTYVLFETcmv5ND3G3upH4yNR5r6NLyFUJtYD5mo',
+    });
+  });
+  it('tolerates http, a trailing slash and a query string', () => {
+    assert.deepEqual(
+      parseDexscreenerUrl('http://dexscreener.com/solana/DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263/?foo=bar'),
+      { chain: 'solana', address: 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263' },
+    );
+  });
+  it('parses other chains instead of rejecting them', () => {
+    assert.deepEqual(
+      parseDexscreenerUrl('https://dexscreener.com/pulsechain/0x4dBF475509AcBecB7BE2236241205800EcF3692F'),
+      { chain: 'pulsechain', address: '0x4dBF475509AcBecB7BE2236241205800EcF3692F' },
+    );
+  });
+  it('rejects non-Dexscreener text', () => {
+    assert.equal(parseDexscreenerUrl('DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263'), null);
+    assert.equal(parseDexscreenerUrl('https://example.com/solana/abc'), null);
+    assert.equal(parseDexscreenerUrl('https://dexscreener.com/solana/too-short'), null);
+    assert.equal(parseDexscreenerUrl(''), null);
+  });
+});
+
+describe('pairFacts socials', () => {
+  it('pulls the X link and first website from info', () => {
+    const f = pairFacts(dexPair());
+    assert.equal(f.twitterUrl, 'https://x.com/testtoken');
+    assert.equal(f.websiteUrl, 'https://example.com');
+    assert.equal(f.tokenMint, 'MintAddress111111111111111111111111111');
+    assert.equal(f.volume6h, 120_000);
+    assert.equal(f.volume1h, 25_000);
+    assert.equal(f.volume5m, 1_200);
+    assert.equal(f.priceChange6h, 1.1);
+    assert.equal(f.priceChange1h, -0.4);
+    assert.equal(f.pairCreatedAtMs, Date.UTC(2026, 7, 12));
+  });
+  it('matches a twitter.com URL even when the type is not twitter', () => {
+    const f = pairFacts(dexPair({ info: { websites: [], socials: [{ type: 'other', url: 'https://twitter.com/someone' }] } }));
+    assert.equal(f.twitterUrl, 'https://twitter.com/someone');
+  });
+  it('returns nulls when info is missing entirely', () => {
+    const pair = dexPair();
+    delete (pair as Partial<DexPair>).info;
+    const f = pairFacts(pair);
+    assert.equal(f.twitterUrl, null);
+    assert.equal(f.websiteUrl, null);
+  });
+  it('treats absent volume and price windows as null, never invented', () => {
+    const pair = dexPair();
+    delete (pair as Partial<DexPair>).volume;
+    delete (pair as Partial<DexPair>).priceChange;
+    const f = pairFacts(pair);
+    assert.equal(f.volume24h, 0);
+    assert.equal(f.volume6h, null);
+    assert.equal(f.priceChange24h, null);
+  });
+});
+
+describe('bestSolanaPair pair-address fallback', () => {
+  const pairAddress = 'HdngvFTYVLFETcmv5ND3G3upH4yNR5r6NLyFUJtYD5mo';
+  const mint = '7jHGjfwer6d7eMjvPuHJdxpRxsQk7TDZ7BxVyHEFpump';
+
+  function fakeFetch(routes: Record<string, unknown>): typeof fetch {
+    return (async (url: string) => {
+      const body = routes[url];
+      if (body === undefined) throw new Error(`unexpected fetch: ${url}`);
+      return { ok: true, json: async () => body } as Response;
+    }) as typeof fetch;
+  }
+
+  it('resolves a pair address to its base token when the mint lookup finds nothing', async () => {
+    const pair = dexPair({
+      pairAddress,
+      baseToken: { address: mint, name: 'TwoStrangers', symbol: 'TWO' },
+      dexId: 'pumpswap',
+    });
+    const fetchImpl = fakeFetch({
+      [`https://api.dexscreener.com/latest/dex/tokens/${pairAddress}`]: { schemaVersion: '1.0.0', pairs: null },
+      [`https://api.dexscreener.com/latest/dex/pairs/solana/${pairAddress}`]: { schemaVersion: '1.0.0', pairs: [pair] },
+    });
+    const dex = new DexscreenerClient(fetchImpl);
+    const facts = await dex.bestSolanaPair(pairAddress);
+    assert.ok(facts !== null);
+    assert.equal(facts!.tokenMint, mint);
+    assert.equal(facts!.tokenSymbol, 'TWO');
+    assert.equal(facts!.dexId, 'pumpswap');
+  });
+
+  it('still takes the mint path first and never calls the pair endpoint', async () => {
+    const pair = dexPair();
+    let calls = 0;
+    const fetchImpl = (async (url: string) => {
+      calls += 1;
+      assert.ok(url.includes('/latest/dex/tokens/'), `expected tokens endpoint, got ${url}`);
+      return { ok: true, json: async () => ({ schemaVersion: '1.0.0', pairs: [pair] }) } as Response;
+    }) as typeof fetch;
+    const dex = new DexscreenerClient(fetchImpl);
+    const facts = await dex.bestSolanaPair('MintAddress111111111111111111111111111');
+    assert.ok(facts !== null);
+    assert.equal(calls, 1);
+  });
+
+  it('returns null when the address is neither a mint nor a pair', async () => {
+    const fetchImpl = fakeFetch({
+      'https://api.dexscreener.com/latest/dex/tokens/UnknownAddress11111111111111111111': {
+        schemaVersion: '1.0.0',
+        pairs: null,
+      },
+      'https://api.dexscreener.com/latest/dex/pairs/solana/UnknownAddress11111111111111111111': {
+        schemaVersion: '1.0.0',
+        pairs: [],
+      },
+    });
+    const dex = new DexscreenerClient(fetchImpl);
+    assert.equal(await dex.bestSolanaPair('UnknownAddress11111111111111111111'), null);
   });
 });
 
