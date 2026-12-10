@@ -27,6 +27,10 @@ const VERDICT_SUMMARY = {
     'I would tread very carefully with this one — the numbers point the wrong way on more than one front.',
 } as const;
 
+/** Sent the moment a real check starts, so the user knows the bot heard them before the numbers come back. */
+export const CHECKING_TEXT =
+  "On it — I'm pulling the numbers on that token now. Give me a moment and your read will be right here.";
+
 export const START_TEXT = [
   "👋 Hi, I'm Radar Bot. I read new Solana tokens and give you a proper, plain-English take on them — what's solid, what's shaky, and why.",
   '',
