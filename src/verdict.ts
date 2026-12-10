@@ -1,8 +1,11 @@
-// Plain-words messages: what the bot actually says to a user.
+// Messages: what the bot actually says to a user.
 //
-// Rules: short sentences, no jargon, numbers with commas, and the honest
-// limit stated every time — the score reads Dexscreener pair data only, and
-// does not check who holds the token or whether mint/freeze authority is live.
+// Voice: a sharp researcher explaining a token to a friend — fuller
+// sentences, a confident analyst tone, clean transitions. Still readable
+// on a phone: no walls of text, and the /check reply stays well under
+// Telegram's 4096-character cap. Numbers use commas. The honest limit is
+// stated every time — the score reads Dexscreener pair data only, and does
+// not check who holds the token or whether mint/freeze authority is live.
 
 import type { PairFacts } from './dexscreener.ts';
 import { SCORE_MODEL, type TokenScore } from './score.ts';
@@ -15,58 +18,71 @@ const VERDICT_LINE = {
   risky: '🚨 High risk',
 } as const;
 
+/** One sentence after the score, in the bot's own voice, per verdict. */
+const VERDICT_SUMMARY = {
+  solid: 'The numbers hold up well — nothing here gives me a serious reason to worry.',
+  careful:
+    'There is real promise here, but a few things give me pause. Read the notes below before you decide anything.',
+  risky:
+    'I would tread very carefully with this one — the numbers point the wrong way on more than one front.',
+} as const;
+
 export const START_TEXT = [
-  "👋 I'm Radar Bot. I check new Solana tokens and tell you in plain words whether one looks solid or sketchy.",
+  "👋 Hi, I'm Radar Bot. I read new Solana tokens and give you a proper, plain-English take on them — what's solid, what's shaky, and why.",
   '',
   'Send me a token address like this:',
   '/check DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263',
   '',
-  'Or just paste a Solana mint address on its own and I will check it.',
-  'Type /help to see everything I can do.',
+  "Or just paste a Solana mint address on its own — no command needed, and I'll check it straight away.",
+  '',
+  'Type /help any time to see everything I can do.',
 ].join('\n');
 
 export const HELP_TEXT = [
-  'Radar Bot — what I can do:',
+  "Here's what I can do for you:",
   '',
-  '/check <mint address> — check a Solana token and get a plain-words verdict.',
-  '/start — what this bot is.',
+  '/check <mint address> — a full read on a Solana token: my score, the reasons behind it, and what trading looked like over the last 24 hours.',
+  '/start — a quick hello, and how to use me.',
   '/help — this list.',
   '',
-  'You can also paste a Solana mint address on its own, no command needed.',
+  "You can also paste a Solana mint address on its own — no command needed, I'll get straight to it.",
   '',
-  'How the score works: I read the token’s biggest Solana pool on Dexscreener — liquidity, 24h volume, pair age, price moves, buys vs sells, and total value vs liquidity — and score it 0–100. 70+ looks solid, 45–69 means be careful, under 45 is high risk.',
+  'How I score: I read the token’s biggest Solana pool on Dexscreener — the money in the pool, how much changed hands in the last day, how old the pair is, how the price moved, who was buying and who was selling, and how the token’s total value stacks up against its liquidity — and turn all of that into a score out of 100. 70 and above looks solid, 45–69 means be careful, and under 45 is high risk.',
   '',
-  'What I do NOT check: who holds the token, or whether the mint/freeze authority is still live. Those need on-chain data. A good score is not a promise — always check for yourself before you buy anything.',
+  "What I can't see: who holds the token, or whether the mint and freeze authority are still live — that takes on-chain data I don't have yet. A good score is a good sign, never a promise. Always check for yourself before you buy anything.",
 ].join('\n');
 
-/** One or two short lines on what people actually did with the coin in the last 24h. */
+/** A line on what people actually did with the coin in the last 24h. */
 export function tradesLine(facts: PairFacts): string {
   const buys = facts.buys24h;
   const sells = facts.sells24h;
   const total = buys + sells;
   if (total === 0) {
-    return '🛒 Trades in the last 24h: none that Dexscreener can see.';
+    return '🛒 Trades in the last 24h: none that Dexscreener can see — quiet to the point of silence, which tells its own story.';
   }
   const b = buys.toLocaleString('en-US');
   const s = sells.toLocaleString('en-US');
   const buyShare = buys / total;
   if (buyShare >= 0.55) {
-    return `🛒 Trades in the last 24h: ${b} buys vs ${s} sells — more people buying than selling.`;
+    return `🛒 Trades in the last 24h: ${b} buys vs ${s} sells — more people buying than selling, and the tape is backing them up.`;
   }
   if (buyShare <= 0.45) {
-    return `🛒 Trades in the last 24h: ${b} buys vs ${s} sells — more people selling than buying. That is worth a careful look.`;
+    return `🛒 Trades in the last 24h: ${b} buys vs ${s} sells — more people selling than buying. That is worth a careful look before you put any money in.`;
   }
-  return `🛒 Trades in the last 24h: ${b} buys vs ${s} sells — roughly even, about as many buying as selling.`;
+  return `🛒 Trades in the last 24h: ${b} buys vs ${s} sells — roughly even, about as many buying as selling, so the market hasn't really picked a side yet.`;
 }
 
 /** The full /check reply for one token: verdict, reasons, numbers, link. */
 export function checkMessage(facts: PairFacts, result: TokenScore): string {
   const lines: string[] = [];
-  lines.push(`${VERDICT_LINE[result.verdict]} — ${facts.tokenName} (${facts.tokenSymbol})`);
-  lines.push(`Score: ${result.score}/100`);
+  lines.push(`${VERDICT_LINE[result.verdict]}: ${facts.tokenName} (${facts.tokenSymbol})`);
+  lines.push(`My score: ${result.score} out of 100`);
+  lines.push(VERDICT_SUMMARY[result.verdict]);
   lines.push('');
+  lines.push('Why I say that:');
   for (const reason of result.reasons) lines.push(`• ${reason}`);
   lines.push('');
+  lines.push('The numbers behind the score:');
   lines.push(`💧 Liquidity: ${usd(facts.liquidityUsd)}`);
   lines.push(`📊 24h volume: ${usd(facts.volume24h)}`);
   lines.push(
@@ -81,27 +97,31 @@ export function checkMessage(facts: PairFacts, result: TokenScore): string {
   lines.push('');
   lines.push(`🔗 ${facts.url}`);
   lines.push('');
-  lines.push('This is not financial advice. I only read Dexscreener pool data — I do not check holders or mint authority.');
+  lines.push(
+    'This is not financial advice — just one read of the pool data. I only see what Dexscreener shows me, and I don’t check who holds the token or whether the mint authority is still live. Always do your own checking before you buy anything.',
+  );
   const text = lines.join('\n');
   return text.length > 4000 ? `${text.slice(0, 3997)}...` : text;
 }
 
-/** Short reply when Dexscreener knows no Solana pair for the mint. */
+/** Reply when Dexscreener knows no Solana pair for the mint. */
 export function notFoundMessage(mint: string): string {
   return [
-    `I could not find a Solana trading pair for ${mint}.`,
+    `I couldn't find a Solana trading pair for ${mint}, so there's nothing for me to score yet.`,
     '',
-    'Check the address is right and that the token actually trades on a Solana DEX (Raydium, Orca, PumpSwap…). Brand-new tokens can take a few minutes to show up on Dexscreener.',
+    "It's worth double-checking the address — and making sure the token actually trades on a Solana DEX like Raydium, Orca or PumpSwap. Brand-new tokens can take a few minutes to show up on Dexscreener, so if it only just launched, give it a little time and try again.",
   ].join('\n');
 }
 
 export const BAD_ADDRESS_TEXT = [
-  "That doesn't look like a Solana mint address.",
+  "That doesn't look like a Solana mint address to me — it's usually a long string of letters and numbers, 32 to 44 characters.",
   '',
-  'Use /check followed by the token address, like:',
+  'Try /check followed by the token address, like this:',
   '/check DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263',
+  '',
+  "Or just paste the address on its own and I'll check it.",
 ].join('\n');
 
-export const UNKNOWN_COMMAND_TEXT = "I don't know that command. Type /help to see what I can do.";
+export const UNKNOWN_COMMAND_TEXT = "Hmm, I don't know that command — type /help and I'll show you everything I can do.";
 
 export const SCORE_MODEL_TEXT = `Score model ${SCORE_MODEL.version}: liquidity ${SCORE_MODEL.liquidityPoints}, volume ${SCORE_MODEL.volumePoints}, age ${SCORE_MODEL.agePoints}, price action ${SCORE_MODEL.pricePoints}, trade balance ${SCORE_MODEL.balancePoints}, FDV vs liquidity ${SCORE_MODEL.fdvPoints}.`;
