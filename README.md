@@ -3,8 +3,11 @@
 A Telegram bot that watches new Solana token launches and explains them in
 plain words — so anyone can tell a solid launch from a trap before they ape in.
 
-**Status:** in progress for [Merry Shipmas](https://merryshipmas.com) (Dec 12–19, 2026).
-The bot is not live yet: it still needs a Telegram bot token (see below).
+**Status:** ✅ LIVE — try it now at [@radarssol_scanbot](https://t.me/radarssol_scanbot).
+
+Send `/start`, then `/check` with a Solana mint address — or just paste a mint on its own. Demo: BONK scored 70/100.
+
+Built for [Merry Shipmas](https://merryshipmas.com) (Dec 12–19, 2026).
 
 ## Who it's for
 
