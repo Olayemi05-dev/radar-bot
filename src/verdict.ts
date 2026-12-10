@@ -39,6 +39,26 @@ export const HELP_TEXT = [
   'What I do NOT check: who holds the token, or whether the mint/freeze authority is still live. Those need on-chain data. A good score is not a promise — always check for yourself before you buy anything.',
 ].join('\n');
 
+/** One or two short lines on what people actually did with the coin in the last 24h. */
+export function tradesLine(facts: PairFacts): string {
+  const buys = facts.buys24h;
+  const sells = facts.sells24h;
+  const total = buys + sells;
+  if (total === 0) {
+    return '🛒 Trades in the last 24h: none that Dexscreener can see.';
+  }
+  const b = buys.toLocaleString('en-US');
+  const s = sells.toLocaleString('en-US');
+  const buyShare = buys / total;
+  if (buyShare >= 0.55) {
+    return `🛒 Trades in the last 24h: ${b} buys vs ${s} sells — more people buying than selling.`;
+  }
+  if (buyShare <= 0.45) {
+    return `🛒 Trades in the last 24h: ${b} buys vs ${s} sells — more people selling than buying. That is worth a careful look.`;
+  }
+  return `🛒 Trades in the last 24h: ${b} buys vs ${s} sells — roughly even, about as many buying as selling.`;
+}
+
 /** The full /check reply for one token: verdict, reasons, numbers, link. */
 export function checkMessage(facts: PairFacts, result: TokenScore): string {
   const lines: string[] = [];
@@ -57,6 +77,7 @@ export function checkMessage(facts: PairFacts, result: TokenScore): string {
   );
   if (facts.priceUsd !== null) lines.push(`💲 Price: $${facts.priceUsd}`);
   if (facts.marketCap !== null) lines.push(`🏷️ Market cap: ${usd(facts.marketCap)}`);
+  lines.push(tradesLine(facts));
   lines.push('');
   lines.push(`🔗 ${facts.url}`);
   lines.push('');
