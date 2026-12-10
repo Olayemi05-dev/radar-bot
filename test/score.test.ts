@@ -9,15 +9,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   DexscreenerClient,
+  DexscreenerError,
   isMintAddress,
   pairFacts,
   parseDexscreenerUrl,
   type DexPair,
   type PairFacts,
 } from '../src/dexscreener.ts';
+import { handleUpdate, noteCheck } from '../src/handler.ts';
 import { scoreToken, verdictFor } from '../src/score.ts';
 import { readStats, recordCheck } from '../src/stats.ts';
-import { checkMessage, nonSolanaMessage, notFoundMessage, socialsLines, tradesLine } from '../src/verdict.ts';
+import { TelegramClient, TelegramError } from '../src/telegram.ts';
+import { CHECKING_TEXT, checkMessage, nonSolanaMessage, notFoundMessage, socialsLines, tradesLine } from '../src/verdict.ts';
 
 function facts(over: Partial<PairFacts> = {}): PairFacts {
   return {
@@ -464,6 +467,189 @@ describe('check counter', () => {
       const keys = Object.keys(JSON.parse(raw) as Record<string, unknown>).sort();
       assert.deepEqual(keys, ['checks', 'lastCheckAt']);
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('client-side timeouts', () => {
+  // A fetch that hangs until its AbortSignal fires — what a stalled
+  // connection looks like to the client.
+  function hangingFetch(): typeof fetch {
+    return (async (_url: string, opts?: { signal?: AbortSignal }) => {
+      await new Promise<void>((_resolve, reject) => {
+        const signal = opts?.signal;
+        if (signal === undefined) return; // never resolves
+        const abort = (): void => {
+          const err = new Error('The operation was aborted');
+          err.name = 'AbortError';
+          reject(err);
+        };
+        if (signal.aborted) abort();
+        else signal.addEventListener('abort', abort, { once: true });
+      });
+      throw new Error('unreachable');
+    }) as typeof fetch;
+  }
+
+  it('aborts a Dexscreener fetch that hangs past the timeout', async () => {
+    const dex = new DexscreenerClient(hangingFetch(), 50);
+    const started = Date.now();
+    await assert.rejects(
+      dex.bestSolanaPair('DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263'),
+      (err: unknown) => err instanceof DexscreenerError && /did not answer within/.test(err.message),
+    );
+    assert.ok(Date.now() - started < 2000, 'should abort quickly, not hang forever');
+  });
+
+  it('aborts a getUpdates long poll that hangs past its timeout', async () => {
+    const tg = new TelegramClient('token', hangingFetch(), { getUpdatesMs: 50 });
+    const started = Date.now();
+    await assert.rejects(
+      tg.getUpdates(0, 30),
+      (err: unknown) => err instanceof TelegramError && /did not answer getUpdates within/.test(err.message),
+    );
+    assert.ok(Date.now() - started < 2000, 'should abort quickly, not hang forever');
+  });
+
+  it('aborts a sendMessage that hangs past its timeout', async () => {
+    const tg = new TelegramClient('token', hangingFetch(), { callMs: 50 });
+    const started = Date.now();
+    await assert.rejects(
+      tg.sendMessage(7, 'hello'),
+      (err: unknown) => err instanceof TelegramError && /did not answer sendMessage within/.test(err.message),
+    );
+    assert.ok(Date.now() - started < 2000, 'should abort quickly, not hang forever');
+  });
+});
+
+describe('instant checking note', () => {
+  // Every test uses its own temp stats file — the real stats.json is never touched.
+  function tmpStatsPath(): { dir: string; path: string } {
+    const dir = mkdtempSync(join(tmpdir(), 'radar-bot-ack-'));
+    return { dir, path: join(dir, 'stats.json') };
+  }
+
+  function fakeTelegram(): { sent: { chatId: number; text: string }[]; client: TelegramClient } {
+    const sent: { chatId: number; text: string }[] = [];
+    const client = {
+      sendMessage: async (chatId: number, text: string) => {
+        sent.push({ chatId, text });
+      },
+    } as unknown as TelegramClient;
+    return { sent, client };
+  }
+
+  function fakeDex(result: PairFacts | null, delayMs = 0): DexscreenerClient {
+    return {
+      bestSolanaPair: async () => {
+        if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+        return result;
+      },
+    } as unknown as DexscreenerClient;
+  }
+
+  function update(text: string, updateId = 1): Parameters<typeof handleUpdate>[0] {
+    return { update_id: updateId, message: { message_id: 1, chat: { id: 7, type: 'private' }, text } };
+  }
+
+  it('sends the checking note before the verdict for a pasted mint', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(update('DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263'), client, fakeDex(facts()), path);
+      assert.equal(sent.length, 2);
+      assert.equal(sent[0]!.text, CHECKING_TEXT);
+      assert.ok(sent[1]!.text.includes('My score:'));
+      assert.equal(readStats(path).checks, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('sends the checking note before the not-found reply too', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(update('DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263'), client, fakeDex(null), path);
+      assert.equal(sent.length, 2);
+      assert.equal(sent[0]!.text, CHECKING_TEXT);
+      assert.ok(sent[1]!.text.includes("couldn't find"));
+      assert.equal(readStats(path).checks, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not send the checking note for /start', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(update('/start'), client, fakeDex(facts()), path);
+      assert.equal(sent.length, 1);
+      assert.ok(sent[0]!.text.includes("I'm Radar Bot"));
+      assert.equal(readStats(path).checks, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not send the checking note for a non-Solana link', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(
+        update('https://dexscreener.com/pulsechain/0x4dBF475509AcBecB7BE2236241205800EcF3692F'),
+        client,
+        fakeDex(facts()),
+        path,
+      );
+      assert.equal(sent.length, 1);
+      assert.ok(sent[0]!.text.includes('only check Solana'));
+      assert.equal(readStats(path).checks, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('logs how long the check took', async () => {
+    const { dir, path } = tmpStatsPath();
+    const lines: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: unknown[]) => {
+      lines.push(args.join(' '));
+    };
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(
+        update('DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263'),
+        client,
+        fakeDex(facts(), 60),
+        path,
+      );
+      assert.equal(sent.length, 2);
+      assert.ok(
+        lines.some((line) => /check #1 done in \d+\.\ds/.test(line)),
+        `expected a timing log, got: ${lines.join(' | ')}`,
+      );
+    } finally {
+      console.log = originalLog;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('noteCheck logs the count and the elapsed time', () => {
+    const { dir, path } = tmpStatsPath();
+    const lines: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: unknown[]) => {
+      lines.push(args.join(' '));
+    };
+    try {
+      noteCheck(1800, path);
+      assert.ok(lines.some((line) => line === 'radar-bot: check #1 done in 1.8s'), `got: ${lines.join(' | ')}`);
+    } finally {
+      console.log = originalLog;
       rmSync(dir, { recursive: true, force: true });
     }
   });
