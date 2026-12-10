@@ -1,0 +1,27 @@
+// Smoke test: fetch two real Solana tokens from Dexscreener and print the
+// score + verdict message for each. No Telegram token needed.
+// Run with: node test/smoke.ts
+
+import { DexscreenerClient } from '../src/dexscreener.ts';
+import { scoreToken } from '../src/score.ts';
+import { checkMessage } from '../src/verdict.ts';
+
+const TOKENS = [
+  { label: 'BONK', mint: 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263' },
+  { label: 'Wrapped SOL', mint: 'So11111111111111111111111111111111111111112' },
+];
+
+const dex = new DexscreenerClient();
+for (const token of TOKENS) {
+  const facts = await dex.bestSolanaPair(token.mint);
+  if (facts === null) {
+    console.log(`${token.label}: no Solana pair found on Dexscreener`);
+    continue;
+  }
+  const result = scoreToken(facts);
+  console.log(`--- ${token.label} (${token.mint}) ---`);
+  console.log(`score: ${result.score}/100 (${result.verdict})`);
+  console.log(checkMessage(facts, result));
+  console.log('');
+}
+console.log('smoke test done.');
