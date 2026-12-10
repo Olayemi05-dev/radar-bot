@@ -21,6 +21,8 @@
 const API_BASE = 'https://api.dexscreener.com';
 const CACHE_TTL_MS = 60_000;
 const MIN_GAP_MS = 300;
+/** A Dexscreener request that takes longer than this is abandoned, not waited on forever. */
+const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
 
 /** One trading pair, in the shape Dexscreener returns it. */
 export interface DexPair {
@@ -176,9 +178,11 @@ export class DexscreenerClient {
   private cache = new Map<string, { at: number; facts: PairFacts | null }>();
   private lastCallAt = 0;
   private fetchImpl: typeof fetch;
+  private fetchTimeoutMs: number;
 
-  constructor(fetchImpl: typeof fetch = fetch) {
+  constructor(fetchImpl: typeof fetch = fetch, fetchTimeoutMs: number = DEFAULT_FETCH_TIMEOUT_MS) {
     this.fetchImpl = fetchImpl;
+    this.fetchTimeoutMs = fetchTimeoutMs;
   }
 
   /** Wait until at least MIN_GAP_MS have passed since the last request. */
@@ -192,8 +196,16 @@ export class DexscreenerClient {
     await this.throttle();
     let res: Response;
     try {
-      res = await this.fetchImpl(url, { headers: { accept: 'application/json' } });
+      res = await this.fetchImpl(url, {
+        headers: { accept: 'application/json' },
+        // A stalled Dexscreener connection must fail fast: without this the
+        // bot can sit on one check forever while the user waits for a reply.
+        signal: AbortSignal.timeout(this.fetchTimeoutMs),
+      });
     } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw new DexscreenerError(`Dexscreener did not answer within ${this.fetchTimeoutMs / 1000}s`);
+      }
       throw new DexscreenerError(`could not reach Dexscreener: ${err instanceof Error ? err.message : String(err)}`);
     }
     if (!res.ok) {
