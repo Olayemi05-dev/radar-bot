@@ -4,6 +4,9 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   DexscreenerClient,
   isMintAddress,
@@ -13,6 +16,7 @@ import {
   type PairFacts,
 } from '../src/dexscreener.ts';
 import { scoreToken, verdictFor } from '../src/score.ts';
+import { readStats, recordCheck } from '../src/stats.ts';
 import { checkMessage, nonSolanaMessage, notFoundMessage, socialsLines, tradesLine } from '../src/verdict.ts';
 
 function facts(over: Partial<PairFacts> = {}): PairFacts {
@@ -405,6 +409,62 @@ describe('tradesLine', () => {
     ]) {
       const f = facts(over);
       assert.ok(checkMessage(f, scoreToken(f)).includes('Trades in the last 24h:'));
+    }
+  });
+});
+
+describe('check counter', () => {
+  // Every test uses its own temp file — the real stats.json is never touched.
+  function tmpStatsPath(): { dir: string; path: string } {
+    const dir = mkdtempSync(join(tmpdir(), 'radar-bot-stats-'));
+    return { dir, path: join(dir, 'stats.json') };
+  }
+
+  it('starts at zero when no stats file exists', () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      assert.deepEqual(readStats(path), { checks: 0, lastCheckAt: null });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('increments and survives a read-back, like a bot restart', () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const first = recordCheck(path);
+      assert.equal(first.checks, 1);
+      assert.match(first.lastCheckAt ?? '', /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+      const second = recordCheck(path);
+      assert.equal(second.checks, 2);
+      // A fresh read — what a restarted bot would see — keeps the total.
+      assert.deepEqual(readStats(path), second);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('falls back to zero for a corrupt stats file', () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      writeFileSync(path, 'not json at all', 'utf-8');
+      assert.deepEqual(readStats(path), { checks: 0, lastCheckAt: null });
+      // Recording over the corrupt file recovers cleanly at 1.
+      assert.equal(recordCheck(path).checks, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('stores only the count and the time — nothing about who or what was checked', () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      recordCheck(path);
+      const raw = readFileSync(path, 'utf-8');
+      const keys = Object.keys(JSON.parse(raw) as Record<string, unknown>).sort();
+      assert.deepEqual(keys, ['checks', 'lastCheckAt']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
