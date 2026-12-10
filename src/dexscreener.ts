@@ -1,4 +1,4 @@
-// Dexscreener client: the bot's only live data source.
+// Dexscreener client: the bot's market data source.
 //
 // Endpoints used (public, no key needed):
 //   GET https://api.dexscreener.com/latest/dex/tokens/<mint>
@@ -63,6 +63,9 @@ export interface PairFacts {
   tokenName: string;
   tokenSymbol: string;
   tokenMint: string;
+  /** What the pair is priced in — needed to spot a pool quoted in a token nobody trades against. */
+  quoteSymbol: string;
+  quoteMint: string;
   priceUsd: number | null;
   liquidityUsd: number;
   volume24h: number;
@@ -121,6 +124,8 @@ export function pairFacts(pair: DexPair, nowMs: number = Date.now()): PairFacts 
     tokenName: pair.baseToken.name,
     tokenSymbol: pair.baseToken.symbol,
     tokenMint: pair.baseToken.address,
+    quoteSymbol: pair.quoteToken.symbol,
+    quoteMint: pair.quoteToken.address,
     priceUsd: Number.isFinite(priceUsd) ? priceUsd : null,
     liquidityUsd: num(pair.liquidity?.usd, 0),
     volume24h: num(pair.volume?.h24, 0),
@@ -175,7 +180,7 @@ export class DexscreenerError extends Error {
 }
 
 export class DexscreenerClient {
-  private cache = new Map<string, { at: number; facts: PairFacts | null }>();
+  private cache = new Map<string, { at: number; facts: PairFacts[] | null }>();
   private lastCallAt = 0;
   private fetchImpl: typeof fetch;
   private fetchTimeoutMs: number;
@@ -221,14 +226,14 @@ export class DexscreenerClient {
   }
 
   /**
-   * The best Solana pair for an address: the one with the most liquidity.
-   * A mint and a pair address look identical, so this tries the address as
-   * a mint first (every pair that trades the token), and when Dexscreener
-   * knows no pair for it as a mint, tries it as a pair address and scores
-   * that pair's base token instead. Returns null when neither works.
-   * Results are cached for 60 seconds per input.
+   * Every Solana pair for an address, biggest liquidity first. A mint and
+   * a pair address look identical, so this tries the address as a mint
+   * first (every pair that trades the token), and when Dexscreener knows
+   * no pair for it as a mint, tries it as a pair address and returns that
+   * pair alone. Returns null when neither works. Results are cached for
+   * 60 seconds per input.
    */
-  async bestSolanaPair(address: string): Promise<PairFacts | null> {
+  async solanaPairs(address: string): Promise<PairFacts[] | null> {
     const key = address.trim();
     const hit = this.cache.get(key);
     if (hit !== undefined && Date.now() - hit.at < CACHE_TTL_MS) return hit.facts;
@@ -241,7 +246,7 @@ export class DexscreenerClient {
     const pairs = ((data.pairs as DexPair[] | null) ?? []).filter((p) => p.chainId === 'solana');
     if (pairs.length > 0) {
       pairs.sort((a, b) => num(b.liquidity?.usd, 0) - num(a.liquidity?.usd, 0));
-      const facts = pairFacts(pairs[0]!);
+      const facts = pairs.map((p) => pairFacts(p));
       this.cache.set(key, { at: Date.now(), facts });
       return facts;
     }
@@ -256,8 +261,57 @@ export class DexscreenerClient {
       this.cache.set(key, { at: Date.now(), facts: null });
       return null;
     }
-    const facts = pairFacts(pairList[0]!);
+    const facts = [pairFacts(pairList[0]!)];
     this.cache.set(key, { at: Date.now(), facts });
     return facts;
   }
+
+  /**
+   * The best Solana pair for an address: the one with the most liquidity.
+   * Same resolution as solanaPairs, just the first of the list.
+   */
+  async bestSolanaPair(address: string): Promise<PairFacts | null> {
+    const pairs = await this.solanaPairs(address);
+    return pairs === null || pairs.length === 0 ? null : pairs[0]!;
+  }
+}
+
+/** Mints a pair can be priced in that the bot trusts for a fallback price. */
+const TRUSTED_QUOTE_MINTS = new Set([
+  'So11111111111111111111111111111111111111112', // Wrapped SOL
+  'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', // USDC
+  'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', // USDT
+]);
+const TRUSTED_QUOTE_SYMBOLS = new Set(['SOL', 'WSOL', 'USDC', 'USDT', 'DAI', 'USD']);
+
+/** A pair priced in SOL or a stablecoin — a price the bot can trust for a fallback. */
+export function isSolOrStableQuote(pair: PairFacts): boolean {
+  return (
+    TRUSTED_QUOTE_MINTS.has(pair.quoteMint) || TRUSTED_QUOTE_SYMBOLS.has(pair.quoteSymbol.toUpperCase())
+  );
+}
+
+/**
+ * Pick the pair to score and show, given the pairs sorted biggest-first
+ * and an independent price (Jupiter) when one is known.
+ *
+ * The biggest pool is the default — but a pool priced in a token nobody
+ * trades against can price the token nonsense-high (TWO's biggest pool
+ * was TWO/MM on Meteora at $6.78 while the real price was ~$0.00141).
+ * When the reference price and the biggest pool's price disagree by more
+ * than 2x either way, fall back to the biggest pool priced in SOL or a
+ * stablecoin. When there is no reference price, no price on the pool, or
+ * no trusted-quoted pool at all, the biggest pool stands.
+ */
+export function pickPair(pairs: PairFacts[], referencePriceUsd: number | null): PairFacts {
+  const biggest = pairs[0]!;
+  if (referencePriceUsd === null || referencePriceUsd <= 0) return biggest;
+  if (biggest.priceUsd === null || biggest.priceUsd <= 0) return biggest;
+  const ratio = biggest.priceUsd / referencePriceUsd;
+  if (ratio >= 0.5 && ratio <= 2) return biggest;
+  // Wild disagreement: the biggest pool's price cannot be trusted.
+  for (const pair of pairs) {
+    if (isSolOrStableQuote(pair)) return pair;
+  }
+  return biggest;
 }
