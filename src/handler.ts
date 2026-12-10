@@ -9,7 +9,9 @@
 // only for real checks — /start, /help, bad addresses and non-Solana links
 // get their single reply without it.
 
-import { DexscreenerClient, isMintAddress, parseDexscreenerUrl } from './dexscreener.ts';
+import { DexscreenerClient, isMintAddress, parseDexscreenerUrl, pickPair } from './dexscreener.ts';
+import { JupiterClient } from './jupiter.ts';
+import { RugCheckClient, lpLockedFor } from './rugcheck.ts';
 import { scoreToken } from './score.ts';
 import { recordCheck } from './stats.ts';
 import { TelegramClient, type TelegramUpdate } from './telegram.ts';
@@ -22,6 +24,7 @@ import {
   checkMessage,
   nonSolanaMessage,
   notFoundMessage,
+  type SafetyExtras,
 } from './verdict.ts';
 
 export async function handleUpdate(
@@ -29,6 +32,8 @@ export async function handleUpdate(
   tg: TelegramClient,
   dex: DexscreenerClient,
   statsPath?: string,
+  rug: RugCheckClient = new RugCheckClient(),
+  jup: JupiterClient = new JupiterClient(),
 ): Promise<void> {
   const message = update.message;
   if (message === undefined || message.text === undefined) return;
@@ -52,7 +57,7 @@ export async function handleUpdate(
       await tg.sendMessage(chatId, BAD_ADDRESS_TEXT);
       return;
     }
-    await resolveAndCheck(chatId, arg, tg, dex, statsPath);
+    await resolveAndCheck(chatId, arg, tg, dex, statsPath, false, rug, jup);
     return;
   }
   if (command !== undefined && command.startsWith('/')) {
@@ -61,7 +66,7 @@ export async function handleUpdate(
   }
   // No command: a Dexscreener link, a mint address or a pair address is a
   // check; anything else gets the hint.
-  await resolveAndCheck(chatId, text, tg, dex, statsPath, true);
+  await resolveAndCheck(chatId, text, tg, dex, statsPath, true, rug, jup);
 }
 
 /**
@@ -78,6 +83,8 @@ async function resolveAndCheck(
   dex: DexscreenerClient,
   statsPath?: string,
   bare = false,
+  rug: RugCheckClient = new RugCheckClient(),
+  jup: JupiterClient = new JupiterClient(),
 ): Promise<void> {
   const trimmed = input.trim();
   const link = parseDexscreenerUrl(trimmed);
@@ -86,11 +93,11 @@ async function resolveAndCheck(
       await tg.sendMessage(chatId, nonSolanaMessage(link.chain));
       return;
     }
-    await checkAndReply(chatId, link.address, tg, dex, statsPath);
+    await checkAndReply(chatId, link.address, tg, dex, statsPath, rug, jup);
     return;
   }
   if (isMintAddress(trimmed)) {
-    await checkAndReply(chatId, trimmed, tg, dex, statsPath);
+    await checkAndReply(chatId, trimmed, tg, dex, statsPath, rug, jup);
     return;
   }
   await tg.sendMessage(
@@ -107,6 +114,8 @@ async function checkAndReply(
   tg: TelegramClient,
   dex: DexscreenerClient,
   statsPath?: string,
+  rug: RugCheckClient = new RugCheckClient(),
+  jup: JupiterClient = new JupiterClient(),
 ): Promise<void> {
   const started = Date.now();
   // Answer at once, before the Dexscreener call, so the user is never left
@@ -119,9 +128,11 @@ async function checkAndReply(
       `radar-bot: could not send the checking note: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
-  let facts;
+  // Dexscreener first: it resolves a pair address to its mint, and lists
+  // every Solana pair so the price can be sanity-checked below.
+  let pairs;
   try {
-    facts = await dex.bestSolanaPair(address);
+    pairs = await dex.solanaPairs(address);
   } catch (err) {
     await tg.sendMessage(
       chatId,
@@ -129,13 +140,51 @@ async function checkAndReply(
     );
     return;
   }
-  if (facts === null) {
+  if (pairs === null || pairs.length === 0) {
     await tg.sendMessage(chatId, notFoundMessage(address));
     noteCheck(Date.now() - started, statsPath);
     return;
   }
+  const mint = pairs[0]!.tokenMint;
+  // RugCheck and Jupiter run in parallel and are fail-soft: either one
+  // going down must never silence the bot — the reply still goes out with
+  // the Dexscreener numbers and one honest line about what is missing.
+  const [rugSettled, jupSettled] = await Promise.allSettled([rug.getReport(mint), jup.getPrice(mint)]);
+  const rugReport = rugSettled.status === 'fulfilled' ? rugSettled.value : null;
+  const rugError = rugSettled.status === 'rejected';
+  const jupiterPrice = jupSettled.status === 'fulfilled' ? jupSettled.value : null;
+  const jupiterError = jupSettled.status === 'rejected';
+
+  // The pair to score: the biggest pool, unless Jupiter's price says its
+  // price is nonsense — then the biggest pool priced in SOL or a stablecoin.
+  const facts = pickPair(pairs, jupiterPrice);
+  const priceFallback = facts !== pairs[0];
+  // Agreement is judged against the BIGGEST pool's price — the one the bot
+  // would have shown without the fallback — so a fallback still reads as
+  // "Jupiter disagreed with the biggest pool", not as a match.
+  const priceAgrees =
+    jupiterPrice === null || pairs[0]!.priceUsd === null
+      ? null
+      : pairs[0]!.priceUsd / jupiterPrice >= 0.5 && pairs[0]!.priceUsd / jupiterPrice <= 2;
+
+  const extras: SafetyExtras = {
+    rugState: rugError ? 'error' : rugReport === null ? 'not-found' : 'ok',
+    riskScore: rugReport?.riskScore ?? null,
+    riskNames: rugReport?.risks.map((r) => r.name) ?? [],
+    riskDanger: rugReport?.risks.some((r) => r.level === 'danger') ?? false,
+    mintAuthorityLive: rugReport?.mintAuthorityLive ?? null,
+    freezeAuthorityLive: rugReport?.freezeAuthorityLive ?? null,
+    topHolderPct: rugReport?.topHolderPct ?? null,
+    holders: rugReport?.holders ?? null,
+    lpLockedPct: rugReport === null ? null : lpLockedFor(rugReport, facts.pairAddress),
+    dexLabel: facts.dexId,
+    jupiterPrice,
+    jupiterError,
+    priceAgrees,
+    priceFallback,
+  };
   const result = scoreToken(facts);
-  await tg.sendMessage(chatId, checkMessage(facts, result));
+  await tg.sendMessage(chatId, checkMessage(facts, result, extras));
   noteCheck(Date.now() - started, statsPath);
 }
 
