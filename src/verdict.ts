@@ -33,7 +33,7 @@ export const START_TEXT = [
   'Send me a token address like this:',
   '/check DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263',
   '',
-  "Or just paste a Solana mint address on its own — no command needed, and I'll check it straight away.",
+  "Or just paste a Solana mint address, a pair address, or a Dexscreener link on its own — no command needed, and I'll check it straight away.",
   '',
   'Type /help any time to see everything I can do.',
 ].join('\n');
@@ -45,11 +45,14 @@ export const HELP_TEXT = [
   '/start — a quick hello, and how to use me.',
   '/help — this list.',
   '',
-  "You can also paste a Solana mint address on its own — no command needed, I'll get straight to it.",
+  "You can also paste any of these on its own — no command needed, I'll get straight to it:",
+  '• a Solana mint address (the token address)',
+  '• a Solana pair address (from a Dexscreener page URL)',
+  '• a Dexscreener link, like https://dexscreener.com/solana/<pair address>',
   '',
   'How I score: I read the token’s biggest Solana pool on Dexscreener — the money in the pool, how much changed hands in the last day, how old the pair is, how the price moved, who was buying and who was selling, and how the token’s total value stacks up against its liquidity — and turn all of that into a score out of 100. 70 and above looks solid, 45–69 means be careful, and under 45 is high risk.',
   '',
-  "What I can't see: who holds the token, or whether the mint and freeze authority are still live — that takes on-chain data I don't have yet. A good score is a good sign, never a promise. Always check for yourself before you buy anything.",
+  "What I can't see: who holds the token, or whether the mint and freeze authority are still live — that takes on-chain data I don't have yet. Dexscreener also doesn't publish a token's all-time high or its launch market cap, so you won't see those two in my report — I never guess a number I don't have. A good score is a good sign, never a promise. Always check for yourself before you buy anything.",
 ].join('\n');
 
 /** A line on what people actually did with the coin in the last 24h. */
@@ -72,6 +75,38 @@ export function tradesLine(facts: PairFacts): string {
   return `🛒 Trades in the last 24h: ${b} buys vs ${s} sells — roughly even, about as many buying as selling, so the market hasn't really picked a side yet.`;
 }
 
+/** A price move as "+12.3%" / "-4.5%", or "—" when Dexscreener doesn't report it. */
+function pct(value: number | null): string {
+  if (value === null) return '—';
+  return `${value >= 0 ? '+' : ''}${value.toFixed(1)}%`;
+}
+
+/** A money amount, or "—" when Dexscreener doesn't report it. */
+function money(value: number | null): string {
+  return value === null ? '—' : usd(value);
+}
+
+/** A date like "16 Jul 2025", in UTC, from a millisecond timestamp. */
+function formatDate(ms: number): string {
+  const d = new Date(ms);
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  return `${d.getUTCDate()} ${months[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
+}
+
+/** The socials + website lines: X (Twitter) first, then the website when one is listed. */
+export function socialsLines(facts: PairFacts): string[] {
+  const lines: string[] = [];
+  if (facts.twitterUrl !== null) {
+    lines.push(`🐦 X (Twitter): ${facts.twitterUrl}`);
+  } else {
+    lines.push('🐦 X (Twitter): no link listed on Dexscreener — worth checking before you trust the project.');
+  }
+  if (facts.websiteUrl !== null) {
+    lines.push(`🌐 Website: ${facts.websiteUrl}`);
+  }
+  return lines;
+}
+
 /** The full /check reply for one token: verdict, reasons, numbers, link. */
 export function checkMessage(facts: PairFacts, result: TokenScore): string {
   const lines: string[] = [];
@@ -84,16 +119,22 @@ export function checkMessage(facts: PairFacts, result: TokenScore): string {
   lines.push('');
   lines.push('The numbers behind the score:');
   lines.push(`💧 Liquidity: ${usd(facts.liquidityUsd)}`);
-  lines.push(`📊 24h volume: ${usd(facts.volume24h)}`);
   lines.push(
-    `🕐 Pair age: ${facts.pairAgeDays === null ? 'unknown' : `${facts.pairAgeDays} day${facts.pairAgeDays === 1 ? '' : 's'}`}`,
+    `📊 Volume — 24h: ${usd(facts.volume24h)} · 6h: ${money(facts.volume6h)} · 1h: ${money(facts.volume1h)} · 5m: ${money(facts.volume5m)}`,
   );
   lines.push(
-    `📈 24h price: ${facts.priceChange24h === null ? 'unknown' : `${facts.priceChange24h >= 0 ? '+' : ''}${facts.priceChange24h.toFixed(1)}%`}`,
+    `📈 Price change — 24h: ${pct(facts.priceChange24h)} · 6h: ${pct(facts.priceChange6h)} · 1h: ${pct(facts.priceChange1h)}`,
+  );
+  lines.push(
+    facts.pairAgeDays === null || facts.pairCreatedAtMs === null
+      ? '🕐 Token age: unknown'
+      : `🕐 Token age: ${facts.pairAgeDays} day${facts.pairAgeDays === 1 ? '' : 's'} (created ${formatDate(facts.pairCreatedAtMs)})`,
   );
   if (facts.priceUsd !== null) lines.push(`💲 Price: $${facts.priceUsd}`);
   if (facts.marketCap !== null) lines.push(`🏷️ Market cap: ${usd(facts.marketCap)}`);
   lines.push(tradesLine(facts));
+  lines.push('');
+  for (const line of socialsLines(facts)) lines.push(line);
   lines.push('');
   lines.push(`🔗 ${facts.url}`);
   lines.push('');
@@ -104,22 +145,31 @@ export function checkMessage(facts: PairFacts, result: TokenScore): string {
   return text.length > 4000 ? `${text.slice(0, 3997)}...` : text;
 }
 
-/** Reply when Dexscreener knows no Solana pair for the mint. */
-export function notFoundMessage(mint: string): string {
+/** Reply when Dexscreener knows no Solana pair for the address. */
+export function notFoundMessage(input: string): string {
   return [
-    `I couldn't find a Solana trading pair for ${mint}, so there's nothing for me to score yet.`,
+    `I couldn't find a Solana trading pair for ${input}, so there's nothing for me to score yet.`,
     '',
-    "It's worth double-checking the address — and making sure the token actually trades on a Solana DEX like Raydium, Orca or PumpSwap. Brand-new tokens can take a few minutes to show up on Dexscreener, so if it only just launched, give it a little time and try again.",
+    "It's worth double-checking what you pasted — I take a token mint address, a pair address, or a Dexscreener link, and the token has to actually trade on a Solana DEX like Raydium, Orca or PumpSwap. Brand-new tokens can take a few minutes to show up on Dexscreener, so if it only just launched, give it a little time and try again.",
+  ].join('\n');
+}
+
+/** Reply when a pasted Dexscreener link is for a chain the bot doesn't cover. */
+export function nonSolanaMessage(chain: string): string {
+  return [
+    `That one is on ${chain} — and I only check Solana tokens for now, so I can't score it for you.`,
+    '',
+    "Paste me a Solana mint address, a Solana pair address, or a Dexscreener link from the solana pages and I'll get straight to it.",
   ].join('\n');
 }
 
 export const BAD_ADDRESS_TEXT = [
-  "That doesn't look like a Solana mint address to me — it's usually a long string of letters and numbers, 32 to 44 characters.",
+  "That doesn't look like something I can check — I need a Solana mint address, a pair address, or a Dexscreener link. An address is usually a long string of letters and numbers, 32 to 44 characters.",
   '',
-  'Try /check followed by the token address, like this:',
+  'Try /check followed by one of those, like this:',
   '/check DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263',
   '',
-  "Or just paste the address on its own and I'll check it.",
+  "Or just paste it on its own and I'll check it.",
 ].join('\n');
 
 export const UNKNOWN_COMMAND_TEXT = "Hmm, I don't know that command — type /help and I'll show you everything I can do.";
