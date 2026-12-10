@@ -4,6 +4,7 @@
 
 import { DexscreenerClient } from '../src/dexscreener.ts';
 import { scoreToken } from '../src/score.ts';
+import { recordCheck } from '../src/stats.ts';
 import { checkMessage } from '../src/verdict.ts';
 
 const TOKENS = [
@@ -25,6 +26,9 @@ for (const token of TOKENS) {
   console.log(`--- ${token.label} (${token.mint}) ---`);
   console.log(`score: ${result.score}/100 (${result.verdict})`);
   console.log(checkMessage(facts, result));
+  console.log('');
+  // Same counter the live bot records per completed check.
+  console.log(`check counter: #${recordCheck().checks}`);
   console.log('');
 }
 console.log('smoke test done.');
