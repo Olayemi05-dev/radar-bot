@@ -19,6 +19,7 @@
 import { readConfig } from './config.ts';
 import { DexscreenerClient, isMintAddress, parseDexscreenerUrl } from './dexscreener.ts';
 import { scoreToken } from './score.ts';
+import { recordCheck } from './stats.ts';
 import { TelegramClient, type TelegramUpdate } from './telegram.ts';
 import {
   BAD_ADDRESS_TEXT,
@@ -127,10 +128,29 @@ async function checkAndReply(
   }
   if (facts === null) {
     await tg.sendMessage(chatId, notFoundMessage(address));
+    noteCheck();
     return;
   }
   const result = scoreToken(facts);
   await tg.sendMessage(chatId, checkMessage(facts, result));
+  noteCheck();
+}
+
+/**
+ * Count one completed check and log the running total for the owner.
+ * A check counts once Dexscreener answered — a scored token or a token
+ * with no pair. Dexscreener errors and non-check replies do not count.
+ * A counter failure must never break the reply, so it is swallowed here.
+ */
+function noteCheck(): void {
+  try {
+    const stats = recordCheck();
+    console.log(`radar-bot: check #${stats.checks} done`);
+  } catch (err) {
+    console.error(
+      `radar-bot: could not record check: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
 }
 
 async function main(): Promise<void> {
