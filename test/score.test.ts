@@ -7,20 +7,23 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import {
-  DexscreenerClient,
-  DexscreenerError,
-  isMintAddress,
-  pairFacts,
-  parseDexscreenerUrl,
-  type DexPair,
-  type PairFacts,
-} from '../src/dexscreener.ts';
+import { DexscreenerClient, DexscreenerError, isMintAddress, pairFacts, parseDexscreenerUrl, pickPair, type DexPair, type PairFacts } from '../src/dexscreener.ts';
 import { handleUpdate, noteCheck } from '../src/handler.ts';
+import { JupiterClient, parseJupiterPrice } from '../src/jupiter.ts';
+import { RugCheckClient, lpLockedFor, parseRugCheckReport, type RugCheckFacts } from '../src/rugcheck.ts';
 import { scoreToken, verdictFor } from '../src/score.ts';
 import { readStats, recordCheck } from '../src/stats.ts';
 import { TelegramClient, TelegramError } from '../src/telegram.ts';
-import { CHECKING_TEXT, checkMessage, nonSolanaMessage, notFoundMessage, socialsLines, tradesLine } from '../src/verdict.ts';
+import {
+  CHECKING_TEXT,
+  checkMessage,
+  nonSolanaMessage,
+  notFoundMessage,
+  safetyLines,
+  socialsLines,
+  tradesLine,
+  type SafetyExtras,
+} from '../src/verdict.ts';
 
 function facts(over: Partial<PairFacts> = {}): PairFacts {
   return {
@@ -30,6 +33,8 @@ function facts(over: Partial<PairFacts> = {}): PairFacts {
     tokenName: 'Test Token',
     tokenSymbol: 'TEST',
     tokenMint: 'TestMintAddress11111111111111111111111111',
+    quoteSymbol: 'SOL',
+    quoteMint: 'So11111111111111111111111111111111111111112',
     priceUsd: 1.0,
     liquidityUsd: 1_000_000,
     volume24h: 500_000,
@@ -542,12 +547,48 @@ describe('instant checking note', () => {
 
   function fakeDex(result: PairFacts | null, delayMs = 0): DexscreenerClient {
     return {
+      solanaPairs: async () => {
+        if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+        return result === null ? null : [result];
+      },
       bestSolanaPair: async () => {
         if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
         return result;
       },
     } as unknown as DexscreenerClient;
   }
+
+  function fakeRug(report: RugCheckFacts | null, err?: Error): RugCheckClient {
+    return {
+      getReport: async () => {
+        if (err !== undefined) throw err;
+        return report;
+      },
+    } as unknown as RugCheckClient;
+  }
+
+  function fakeJup(price: number | null, err?: Error): JupiterClient {
+    return {
+      getPrice: async () => {
+        if (err !== undefined) throw err;
+        return price;
+      },
+    } as unknown as JupiterClient;
+  }
+
+  // A clean RugCheck report (TWO, live numbers 2026-12-10) and a clean
+  // Jupiter price, for the handler tests that need both sources present.
+  const cleanRug = (over: Partial<RugCheckFacts> = {}): RugCheckFacts => ({
+    mint: 'TestMintAddress11111111111111111111111111',
+    riskScore: 1,
+    risks: [],
+    mintAuthorityLive: false,
+    freezeAuthorityLive: false,
+    topHolderPct: 4.2,
+    holders: 17341,
+    markets: [{ pairAddress: 'pair', lpLockedPct: 99.99 }],
+    ...over,
+  });
 
   function update(text: string, updateId = 1): Parameters<typeof handleUpdate>[0] {
     return { update_id: updateId, message: { message_id: 1, chat: { id: 7, type: 'private' }, text } };
@@ -557,7 +598,14 @@ describe('instant checking note', () => {
     const { dir, path } = tmpStatsPath();
     try {
       const { sent, client } = fakeTelegram();
-      await handleUpdate(update('DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263'), client, fakeDex(facts()), path);
+      await handleUpdate(
+        update('DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263'),
+        client,
+        fakeDex(facts()),
+        path,
+        fakeRug(cleanRug()),
+        fakeJup(1.0),
+      );
       assert.equal(sent.length, 2);
       assert.equal(sent[0]!.text, CHECKING_TEXT);
       assert.ok(sent[1]!.text.includes('My score:'));
@@ -571,7 +619,14 @@ describe('instant checking note', () => {
     const { dir, path } = tmpStatsPath();
     try {
       const { sent, client } = fakeTelegram();
-      await handleUpdate(update('DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263'), client, fakeDex(null), path);
+      await handleUpdate(
+        update('DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263'),
+        client,
+        fakeDex(null),
+        path,
+        fakeRug(cleanRug()),
+        fakeJup(1.0),
+      );
       assert.equal(sent.length, 2);
       assert.equal(sent[0]!.text, CHECKING_TEXT);
       assert.ok(sent[1]!.text.includes("couldn't find"));
@@ -626,6 +681,8 @@ describe('instant checking note', () => {
         client,
         fakeDex(facts(), 60),
         path,
+        fakeRug(cleanRug()),
+        fakeJup(1.0),
       );
       assert.equal(sent.length, 2);
       assert.ok(
@@ -650,6 +707,580 @@ describe('instant checking note', () => {
       assert.ok(lines.some((line) => line === 'radar-bot: check #1 done in 1.8s'), `got: ${lines.join(' | ')}`);
     } finally {
       console.log = originalLog;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('parseRugCheckReport', () => {
+  // Real replies, live 2026-12-10. TWO (the token Omosowone showed us) and
+  // BONK. The top-level lpLockedPct came back null for both while the
+  // pair's own market reported a real number.
+  const twoReport = {
+    score: 1,
+    score_normalised: 1,
+    risks: [],
+    mintAuthority: null,
+    freezeAuthority: null,
+    topHolders: [
+      { address: 'Holder11111111111111111111111111111111', pct: 4.2 },
+      { address: 'Holder22222222222222222222222222222222', pct: 3.1 },
+    ],
+    totalHolders: 17341,
+    lpLockedPct: null,
+    markets: [
+      {
+        pubkey: 'HdngvFTYVLFETcmv5ND3G3upH4yNR5r6NLyFUJtYD5mo',
+        marketType: 'pumpswap',
+        lp: { lpLockedPct: 99.99, lpLockedUSD: 118181 },
+      },
+    ],
+  };
+  const bonkReport = {
+    score: 101,
+    score_normalised: 7,
+    risks: [{ name: 'Mutable metadata', level: 'warn', description: 'Metadata is mutable', score: 100, value: '' }],
+    mintAuthority: null,
+    freezeAuthority: null,
+    topHolders: [{ address: 'Holder11111111111111111111111111111111', pct: 10.6 }],
+    totalHolders: 2130422,
+    lpLockedPct: null,
+    markets: [],
+  };
+
+  it('reads the TWO report: risk 1, authorities gone, top holder 4.2%', () => {
+    const f = parseRugCheckReport(twoReport, '7jHGjfwer6d7eMjvPuHJdxpRxsQk7TDZ7BxVyHEFpump');
+    assert.equal(f.riskScore, 1);
+    assert.deepEqual(f.risks, []);
+    assert.equal(f.mintAuthorityLive, false);
+    assert.equal(f.freezeAuthorityLive, false);
+    assert.equal(f.topHolderPct, 4.2);
+    assert.equal(f.holders, 17341);
+    assert.equal(f.markets.length, 1);
+  });
+
+  it('reads the BONK report: risk 7, one warning, top holder 10.6%', () => {
+    const f = parseRugCheckReport(bonkReport, 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263');
+    assert.equal(f.riskScore, 7);
+    assert.deepEqual(f.risks, [{ name: 'Mutable metadata', level: 'warn' }]);
+    assert.equal(f.mintAuthorityLive, false);
+    assert.equal(f.freezeAuthorityLive, false);
+    assert.equal(f.topHolderPct, 10.6);
+    assert.equal(f.holders, 2130422);
+  });
+
+  it('reads LP-locked from the checked pair market, not the null top level', () => {
+    const f = parseRugCheckReport(twoReport, '7jHGjfwer6d7eMjvPuHJdxpRxsQk7TDZ7BxVyHEFpump');
+    assert.equal(lpLockedFor(f, 'HdngvFTYVLFETcmv5ND3G3upH4yNR5r6NLyFUJtYD5mo'), 99.99);
+  });
+
+  it('says LP-locked is unknown for a market that is not the checked pair', () => {
+    const f = parseRugCheckReport(twoReport, '7jHGjfwer6d7eMjvPuHJdxpRxsQk7TDZ7BxVyHEFpump');
+    // The other pair's number must never stand in for this pair's.
+    assert.equal(lpLockedFor(f, 'SomeOtherPair11111111111111111111111111'), null);
+  });
+
+  it('treats a live mint authority as live, and a missing field as unknown', () => {
+    const live = parseRugCheckReport({ ...twoReport, mintAuthority: 'Auth11111111111111111111111111111111' }, 'mint');
+    assert.equal(live.mintAuthorityLive, true);
+    const missing = parseRugCheckReport({ score_normalised: 5 }, 'mint');
+    assert.equal(missing.mintAuthorityLive, null);
+    assert.equal(missing.freezeAuthorityLive, null);
+    assert.equal(missing.riskScore, 5);
+    assert.equal(missing.topHolderPct, null);
+    assert.equal(missing.holders, null);
+    assert.deepEqual(missing.markets, []);
+  });
+
+  it('returns nulls, never invented numbers, for a non-object reply', () => {
+    const f = parseRugCheckReport(null, 'mint');
+    assert.equal(f.riskScore, null);
+    assert.deepEqual(f.risks, []);
+    assert.equal(f.topHolderPct, null);
+  });
+});
+
+describe('RugCheckClient', () => {
+  const mint = '7jHGjfwer6d7eMjvPuHJdxpRxsQk7TDZ7BxVyHEFpump';
+  const url = `https://api.rugcheck.xyz/v1/tokens/${mint}/report`;
+
+  function fakeFetch(status: number, body: unknown): typeof fetch {
+    return (async () => {
+      return { ok: status >= 200 && status < 300, status, json: async () => body } as Response;
+    }) as typeof fetch;
+  }
+
+  it('returns null on 404 — a token RugCheck has never seen', async () => {
+    const client = new RugCheckClient(fakeFetch(404, { error: 'not found' }));
+    assert.equal(await client.getReport(mint), null);
+  });
+
+  it('throws on a 429 instead of pretending the token is safe', async () => {
+    const client = new RugCheckClient(fakeFetch(429, { error: 'rate limited' }));
+    await assert.rejects(client.getReport(mint), (err: unknown) => err instanceof Error && /429/.test(err.message));
+  });
+
+  it('parses a live-shaped report', async () => {
+    const client = new RugCheckClient(
+      fakeFetch(200, { score: 1, score_normalised: 1, risks: [], mintAuthority: null, freezeAuthority: null, topHolders: [{ pct: 4.2 }], totalHolders: 17341, markets: [] }),
+    );
+    const facts = await client.getReport(mint);
+    assert.ok(facts !== null);
+    assert.equal(facts!.riskScore, 1);
+    assert.equal(facts!.topHolderPct, 4.2);
+  });
+
+  it('aborts a fetch that hangs past the timeout', async () => {
+    const hanging = (async (_url: string, opts?: { signal?: AbortSignal }) => {
+      await new Promise<void>((_resolve, reject) => {
+        const signal = opts?.signal;
+        if (signal === undefined) return;
+        const abort = (): void => {
+          const err = new Error('The operation was aborted');
+          err.name = 'AbortError';
+          reject(err);
+        };
+        if (signal.aborted) abort();
+        else signal.addEventListener('abort', abort, { once: true });
+      });
+      throw new Error('unreachable');
+    }) as typeof fetch;
+    const client = new RugCheckClient(hanging, 50);
+    const started = Date.now();
+    await assert.rejects(
+      client.getReport(mint),
+      (err: unknown) => err instanceof Error && /did not answer within/.test(err.message),
+    );
+    assert.ok(Date.now() - started < 2000, 'should abort quickly, not hang forever');
+  });
+});
+
+describe('parseJupiterPrice', () => {
+  const bonk = 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263';
+  // The live v3 shape: a flat map keyed by mint, each entry carrying usdPrice.
+  const reply = {
+    [bonk]: { usdPrice: 0.000001857, priceChange24h: -2.24 },
+    '7jHGjfwer6d7eMjvPuHJdxpRxsQk7TDZ7BxVyHEFpump': { usdPrice: 0.00141, priceChange24h: 108.4 },
+  };
+
+  it('reads the price from the live v3 shape', () => {
+    assert.equal(parseJupiterPrice(reply, bonk), 0.000001857);
+    assert.equal(parseJupiterPrice(reply, '7jHGjfwer6d7eMjvPuHJdxpRxsQk7TDZ7BxVyHEFpump'), 0.00141);
+  });
+
+  it('tolerates a data wrapper and a price field', () => {
+    assert.equal(parseJupiterPrice({ data: { [bonk]: { price: 0.00141 } } }, bonk), 0.00141);
+  });
+
+  it('returns null when Jupiter lists no price for the mint', () => {
+    assert.equal(parseJupiterPrice(reply, 'UnknownMint111111111111111111111111111'), null);
+    assert.equal(parseJupiterPrice({ data: {} }, bonk), null);
+    assert.equal(parseJupiterPrice({}, bonk), null);
+  });
+
+  it('returns null for a non-number or non-positive price', () => {
+    assert.equal(parseJupiterPrice({ [bonk]: { usdPrice: 'cheap' } }, bonk), null);
+    assert.equal(parseJupiterPrice({ [bonk]: { usdPrice: 0 } }, bonk), null);
+  });
+});
+
+describe('JupiterClient', () => {
+  const mint = 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263';
+
+  it('throws on a 429 instead of inventing a price', async () => {
+    const fetchImpl = (async () => {
+      return { ok: false, status: 429, json: async () => ({}) } as Response;
+    }) as typeof fetch;
+    const client = new JupiterClient(fetchImpl);
+    await assert.rejects(client.getPrice(mint), (err: unknown) => err instanceof Error && /429/.test(err.message));
+  });
+
+  it('returns null when the token is simply not listed', async () => {
+    const fetchImpl = (async () => {
+      return { ok: true, status: 200, json: async () => ({ data: {}, timeTaken: 0.01 }) } as Response;
+    }) as typeof fetch;
+    const client = new JupiterClient(fetchImpl);
+    assert.equal(await client.getPrice(mint), null);
+  });
+
+  it('aborts a fetch that hangs past the timeout', async () => {
+    const hanging = (async (_url: string, opts?: { signal?: AbortSignal }) => {
+      await new Promise<void>((_resolve, reject) => {
+        const signal = opts?.signal;
+        if (signal === undefined) return;
+        const abort = (): void => {
+          const err = new Error('The operation was aborted');
+          err.name = 'AbortError';
+          reject(err);
+        };
+        if (signal.aborted) abort();
+        else signal.addEventListener('abort', abort, { once: true });
+      });
+      throw new Error('unreachable');
+    }) as typeof fetch;
+    const client = new JupiterClient(hanging, 50);
+    const started = Date.now();
+    await assert.rejects(
+      client.getPrice(mint),
+      (err: unknown) => err instanceof Error && /did not answer within/.test(err.message),
+    );
+    assert.ok(Date.now() - started < 2000, 'should abort quickly, not hang forever');
+  });
+});
+
+describe('pickPair', () => {
+  const twoMint = '7jHGjfwer6d7eMjvPuHJdxpRxsQk7TDZ7BxVyHEFpump';
+  // TWO's real pairs, live 2026-12-10: the biggest pool is TWO/MM on
+  // Meteora at $6.78, while the SOL pairs price TWO at ~$0.00141.
+  const mmPair = facts({
+    pairAddress: 'TWOMMPairAddress111111111111111111111111',
+    dexId: 'meteora',
+    tokenName: 'TwoStrangers',
+    tokenSymbol: 'TWO',
+    tokenMint: twoMint,
+    quoteSymbol: 'MM',
+    quoteMint: 'MMTokenMint1111111111111111111111111111',
+    priceUsd: 6.78,
+    liquidityUsd: 2_041_789,
+  });
+  const meteoraSolPair = facts({
+    pairAddress: 'MeteoraSOLPair1111111111111111111111111',
+    dexId: 'meteora',
+    tokenName: 'TwoStrangers',
+    tokenSymbol: 'TWO',
+    tokenMint: twoMint,
+    quoteSymbol: 'SOL',
+    quoteMint: 'So11111111111111111111111111111111111111112',
+    priceUsd: 0.001412,
+    liquidityUsd: 158_539,
+  });
+  const pumpswapSolPair = facts({
+    pairAddress: 'HdngvFTYVLFETcmv5ND3G3upH4yNR5r6NLyFUJtYD5mo',
+    dexId: 'pumpswap',
+    tokenName: 'TwoStrangers',
+    tokenSymbol: 'TWO',
+    tokenMint: twoMint,
+    quoteSymbol: 'SOL',
+    quoteMint: 'So11111111111111111111111111111111111111112',
+    priceUsd: 0.001435,
+    liquidityUsd: 118_181,
+  });
+  const pairs = [mmPair, meteoraSolPair, pumpswapSolPair];
+
+  it('falls back to the biggest SOL-quoted pool when the biggest pool price is nonsense', () => {
+    const chosen = pickPair(pairs, 0.00141);
+    assert.equal(chosen.pairAddress, meteoraSolPair.pairAddress);
+    assert.equal(chosen.priceUsd, 0.001412);
+  });
+
+  it('keeps the biggest pool when Jupiter agrees with it', () => {
+    assert.equal(pickPair(pairs, 6.5).pairAddress, mmPair.pairAddress);
+    assert.equal(pickPair([meteoraSolPair, pumpswapSolPair], 0.00141).pairAddress, meteoraSolPair.pairAddress);
+  });
+
+  it('keeps the biggest pool when there is no reference price', () => {
+    assert.equal(pickPair(pairs, null).pairAddress, mmPair.pairAddress);
+  });
+
+  it('keeps the biggest pool when no SOL or stablecoin pool exists', () => {
+    const onlyMm = [mmPair];
+    assert.equal(pickPair(onlyMm, 0.00141).pairAddress, mmPair.pairAddress);
+  });
+
+  it('treats a 2x disagreement as agreement, and a bigger one as wild', () => {
+    assert.equal(pickPair(pairs, 3.39).pairAddress, mmPair.pairAddress); // exactly 2x: still trusted
+    assert.equal(pickPair(pairs, 3.0).pairAddress, meteoraSolPair.pairAddress); // 2.26x: not trusted
+  });
+});
+
+describe('safetyLines', () => {
+  function extras(over: Partial<SafetyExtras> = {}): SafetyExtras {
+    return {
+      rugState: 'ok',
+      riskScore: 1,
+      riskNames: [],
+      riskDanger: false,
+      mintAuthorityLive: false,
+      freezeAuthorityLive: false,
+      topHolderPct: 4.2,
+      holders: 17341,
+      lpLockedPct: 99.99,
+      dexLabel: 'pumpswap',
+      jupiterPrice: 0.00141,
+      jupiterError: false,
+      priceAgrees: true,
+      priceFallback: false,
+      ...over,
+    };
+  }
+
+  it('reads like the plan example for TWO', () => {
+    const lines = safetyLines(extras());
+    assert.ok(lines[0]!.includes('Safety check (RugCheck): risk 1/100 — no red flags'));
+    assert.ok(lines[0]!.includes('Mint and freeze authority are both gone'));
+    assert.ok(lines[0]!.includes('Biggest holder owns 4.2% of supply across 17,341 holders'));
+    assert.ok(lines[0]!.includes('The pumpswap liquidity is ~100% locked'));
+    assert.ok(lines[1]!.includes('Second price (Jupiter): $0.00141 — matches Dexscreener'));
+  });
+
+  it('names the single warning for BONK', () => {
+    const lines = safetyLines(
+      extras({
+        riskScore: 7,
+        riskNames: ['Mutable metadata'],
+        topHolderPct: 10.6,
+        holders: 2130422,
+        lpLockedPct: null,
+        dexLabel: 'raydium',
+        jupiterPrice: 0.000001857,
+      }),
+    );
+    assert.ok(lines[0]!.includes('risk 7/100 — one warning (Mutable metadata)'));
+    assert.ok(lines[0]!.includes('Biggest holder owns 10.6% of supply across 2,130,422 holders'));
+    assert.ok(!lines[0]!.includes('locked'));
+    assert.ok(lines[1]!.includes('Second price (Jupiter): $0.00000186 — matches Dexscreener'));
+  });
+
+  it('warns plainly when the mint authority is still live', () => {
+    const lines = safetyLines(extras({ mintAuthorityLive: true, freezeAuthorityLive: true }));
+    assert.ok(lines[0]!.includes('Mint authority is still live'));
+    assert.ok(lines[0]!.includes('Freeze authority is still live'));
+    assert.ok(!lines[0]!.includes('both gone'));
+  });
+
+  it('says so honestly when RugCheck did not answer', () => {
+    const lines = safetyLines(extras({ rugState: 'error' }));
+    assert.ok(lines[0]!.includes("the risk check didn't answer this time"));
+    assert.ok(lines[0]!.includes('Dexscreener only'));
+  });
+
+  it('says so plainly when RugCheck has never seen the token', () => {
+    const lines = safetyLines(extras({ rugState: 'not-found' }));
+    assert.ok(lines[0]!.includes('RugCheck has no report for this token yet'));
+  });
+
+  it('says Jupiter did not answer instead of inventing a second price', () => {
+    const lines = safetyLines(extras({ jupiterPrice: null, jupiterError: true, priceAgrees: null }));
+    assert.ok(lines[1]!.includes("Second price (Jupiter): didn't answer this time"));
+  });
+
+  it('explains the fallback when the biggest pool price disagreed', () => {
+    const lines = safetyLines(extras({ priceAgrees: false, priceFallback: true }));
+    assert.ok(lines[1]!.includes("didn't match the biggest pool's price"));
+    assert.ok(lines[1]!.includes('biggest pool priced in SOL instead'));
+  });
+});
+
+describe('checkMessage with safety extras', () => {
+  function extras(over: Partial<SafetyExtras> = {}): SafetyExtras {
+    return {
+      rugState: 'ok',
+      riskScore: 1,
+      riskNames: [],
+      riskDanger: false,
+      mintAuthorityLive: false,
+      freezeAuthorityLive: false,
+      topHolderPct: 4.2,
+      holders: 17341,
+      lpLockedPct: 99.99,
+      dexLabel: 'pumpswap',
+      jupiterPrice: 0.00141,
+      jupiterError: false,
+      priceAgrees: true,
+      priceFallback: false,
+      ...over,
+    };
+  }
+
+  it('adds the safety block after the numbers and keeps the reply short', () => {
+    const f = facts();
+    const text = checkMessage(f, scoreToken(f), extras());
+    assert.ok(text.includes('Safety check (RugCheck): risk 1/100'));
+    assert.ok(text.includes('Second price (Jupiter): $0.00141'));
+    assert.ok(text.indexOf('Safety check') > text.indexOf('Trades in the last 24h:'));
+    assert.ok(text.includes('not financial advice'));
+    assert.ok(text.length <= 4096);
+  });
+
+  it('does not change the score when safety data is added', () => {
+    const f = facts();
+    const plain = scoreToken(f);
+    const withExtras = checkMessage(f, plain, extras());
+    assert.ok(withExtras.includes(`My score: ${plain.score} out of 100`));
+  });
+
+  it('keeps the old reply shape when no safety data is passed', () => {
+    const f = facts();
+    const text = checkMessage(f, scoreToken(f));
+    assert.ok(!text.includes('Safety check'));
+    assert.ok(text.includes('only see what Dexscreener shows me'));
+  });
+});
+
+describe('handler with RugCheck and Jupiter', () => {
+  function tmpStatsPath(): { dir: string; path: string } {
+    const dir = mkdtempSync(join(tmpdir(), 'radar-bot-safety-'));
+    return { dir, path: join(dir, 'stats.json') };
+  }
+
+  function fakeTelegram(): { sent: { chatId: number; text: string }[]; client: TelegramClient } {
+    const sent: { chatId: number; text: string }[] = [];
+    const client = {
+      sendMessage: async (chatId: number, text: string) => {
+        sent.push({ chatId, text });
+      },
+    } as unknown as TelegramClient;
+    return { sent, client };
+  }
+
+  function fakeDexList(pairs: PairFacts[] | null): DexscreenerClient {
+    return {
+      solanaPairs: async () => pairs,
+      bestSolanaPair: async () => (pairs === null || pairs.length === 0 ? null : pairs[0]!),
+    } as unknown as DexscreenerClient;
+  }
+
+  function fakeRug(report: RugCheckFacts | null, err?: Error): RugCheckClient {
+    return {
+      getReport: async () => {
+        if (err !== undefined) throw err;
+        return report;
+      },
+    } as unknown as RugCheckClient;
+  }
+
+  function fakeJup(price: number | null, err?: Error): JupiterClient {
+    return {
+      getPrice: async () => {
+        if (err !== undefined) throw err;
+        return price;
+      },
+    } as unknown as JupiterClient;
+  }
+
+  function update(text: string, updateId = 1): Parameters<typeof handleUpdate>[0] {
+    return { update_id: updateId, message: { message_id: 1, chat: { id: 7, type: 'private' }, text } };
+  }
+
+  const twoMint = '7jHGjfwer6d7eMjvPuHJdxpRxsQk7TDZ7BxVyHEFpump';
+  const twoRug: RugCheckFacts = {
+    mint: twoMint,
+    riskScore: 1,
+    risks: [],
+    mintAuthorityLive: false,
+    freezeAuthorityLive: false,
+    topHolderPct: 4.2,
+    holders: 17341,
+    markets: [{ pairAddress: 'MeteoraSOLPair1111111111111111111111111', lpLockedPct: 40.2 }],
+  };
+
+  it('includes the safety block in a normal check reply', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(
+        update(twoMint),
+        client,
+        fakeDexList([
+          facts({
+            pairAddress: 'MeteoraSOLPair1111111111111111111111111',
+            dexId: 'meteora',
+            tokenName: 'TwoStrangers',
+            tokenSymbol: 'TWO',
+            tokenMint: twoMint,
+            priceUsd: 0.001412,
+            liquidityUsd: 158_539,
+          }),
+        ]),
+        path,
+        fakeRug(twoRug),
+        fakeJup(0.00141),
+      );
+      assert.equal(sent.length, 2);
+      assert.ok(sent[1]!.text.includes('Safety check (RugCheck): risk 1/100 — no red flags'));
+      assert.ok(sent[1]!.text.includes('Biggest holder owns 4.2%'));
+      assert.ok(sent[1]!.text.includes('Second price (Jupiter): $0.00141 — matches Dexscreener'));
+      assert.equal(readStats(path).checks, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('still answers with the Dexscreener reply when RugCheck throws', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(
+        update(twoMint),
+        client,
+        fakeDexList([facts({ tokenName: 'TwoStrangers', tokenSymbol: 'TWO', tokenMint: twoMint })]),
+        path,
+        fakeRug(null, new Error('RugCheck answered 429')),
+        fakeJup(0.00141),
+      );
+      assert.equal(sent.length, 2);
+      assert.ok(sent[1]!.text.includes('My score:'));
+      assert.ok(sent[1]!.text.includes("the risk check didn't answer this time"));
+      assert.equal(readStats(path).checks, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('still answers with the Dexscreener reply when Jupiter throws', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(
+        update(twoMint),
+        client,
+        fakeDexList([facts({ tokenName: 'TwoStrangers', tokenSymbol: 'TWO', tokenMint: twoMint })]),
+        path,
+        fakeRug(twoRug),
+        fakeJup(null, new Error('Jupiter answered 429')),
+      );
+      assert.equal(sent.length, 2);
+      assert.ok(sent[1]!.text.includes('My score:'));
+      assert.ok(sent[1]!.text.includes("Second price (Jupiter): didn't answer this time"));
+      assert.equal(readStats(path).checks, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('never shows the $6.78 TWO/MM price: the fallback pair is scored instead', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      const mmPair = facts({
+        pairAddress: 'TWOMMPairAddress111111111111111111111111',
+        dexId: 'meteora',
+        tokenName: 'TwoStrangers',
+        tokenSymbol: 'TWO',
+        tokenMint: twoMint,
+        quoteSymbol: 'MM',
+        quoteMint: 'MMTokenMint1111111111111111111111111111',
+        priceUsd: 6.78,
+        liquidityUsd: 2_041_789,
+      });
+      const meteoraSolPair = facts({
+        pairAddress: 'MeteoraSOLPair1111111111111111111111111',
+        dexId: 'meteora',
+        tokenName: 'TwoStrangers',
+        tokenSymbol: 'TWO',
+        tokenMint: twoMint,
+        quoteSymbol: 'SOL',
+        quoteMint: 'So11111111111111111111111111111111111111112',
+        priceUsd: 0.001412,
+        liquidityUsd: 158_539,
+      });
+      await handleUpdate(update(twoMint), client, fakeDexList([mmPair, meteoraSolPair]), path, fakeRug(twoRug), fakeJup(0.00141));
+      assert.equal(sent.length, 2);
+      assert.ok(sent[1]!.text.includes('Price: $0.001412'), `reply showed the wrong price: ${sent[1]!.text}`);
+      assert.ok(!sent[1]!.text.includes('$6.78'), 'the nonsense MM price must never appear');
+      assert.ok(sent[1]!.text.includes("didn't match the biggest pool's price"));
+      assert.equal(readStats(path).checks, 1);
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
