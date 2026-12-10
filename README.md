@@ -84,12 +84,13 @@ No token name is ever special-cased: the same function scores every mint.
 
 ### What each report shows
 
-Beyond the score and its reasons, every `/check` reply shows, all from
-Dexscreener pair data:
+Beyond the score and its reasons, every `/check` reply shows:
 
-- **Volume** across 24h / 6h / 1h / 5m, and **price change** across 24h / 6h / 1h.
+- **Volume** across 24h / 6h / 1h / 5m, and **price change** across 24h / 6h / 1h — all from Dexscreener pair data.
 - **Token age** in days, plus the date the pair was created.
 - **Trades** in the last 24h: buys vs sells, and who is winning.
+- **Safety check (RugCheck):** a risk score out of 100, whether the mint and freeze authority are still live, the biggest holder's share of supply, and how much of the checked pair's liquidity is locked.
+- **Second price (Jupiter):** a live price from a second source, so one pool's price is never the only word on it. When Jupiter's price and the biggest pool's price disagree wildly, the bot shows the biggest pool priced in SOL or a stablecoin instead — a pool priced in a token nobody trades against can price a token nonsense-high, and the bot will not show that number.
 - **X (Twitter)**: the token's linked X account when Dexscreener lists one,
   or a plain note when it doesn't — plus the project's website when one is
   listed.
@@ -101,10 +102,11 @@ the bot can't show them and won't guess them.
 
 ### What it does NOT check
 
-Dexscreener does not expose who holds the token, or whether the mint or
-freeze authority is still live. Those need on-chain data and are out of scope
-for this version. **A good score is not a promise** — the bot says so in every
-reply. Always check for yourself before you buy anything.
+The 0–100 score itself reads Dexscreener pair data only — RugCheck is
+shown in the report, not folded into the score, so no token's verdict
+changes overnight because of it. **A good score is not a promise** — the
+bot says so in every reply. Always check for yourself before you buy
+anything.
 
 ## Watch mode (optional, off by default)
 
@@ -140,13 +142,15 @@ src/
   main.ts         entrypoint: long polling, command routing, shutdown
   config.ts       env vars only, never a hardcoded token
   telegram.ts     Telegram Bot API client (getUpdates, sendMessage)
-  dexscreener.ts  Dexscreener client: best Solana pair per mint, 60s cache
+  dexscreener.ts  Dexscreener client: Solana pairs per mint, 60s cache
+  rugcheck.ts     RugCheck client: risk report per mint, 60s cache
+  jupiter.ts      Jupiter client: second price per mint, 60s cache
   score.ts        transparent 0–100 scorer, same spirit as the radar model
   verdict.ts      plain-words messages
   watch.ts        watchlist poller, off by default
 test/
   score.test.ts   unit tests (node --test)
-  smoke.ts        live Dexscreener check, no Telegram token needed
+  smoke.ts        live check against all three sources, no Telegram token needed
 ```
 
 ## Background
