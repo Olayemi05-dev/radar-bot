@@ -6,7 +6,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { isMintAddress, type PairFacts } from '../src/dexscreener.ts';
 import { scoreToken, verdictFor } from '../src/score.ts';
-import { checkMessage } from '../src/verdict.ts';
+import { checkMessage, tradesLine } from '../src/verdict.ts';
 
 function facts(over: Partial<PairFacts> = {}): PairFacts {
   return {
@@ -135,6 +135,7 @@ describe('checkMessage', () => {
     assert.ok(text.includes('Liquidity:'));
     assert.ok(text.includes('24h volume:'));
     assert.ok(text.includes('Pair age:'));
+    assert.ok(text.includes('Trades in the last 24h:'));
     assert.ok(text.includes('dexscreener.com'));
     assert.ok(text.includes('not financial advice'));
     assert.ok(text.length <= 4096);
@@ -144,5 +145,42 @@ describe('checkMessage', () => {
     const f = facts({ liquidityUsd: 800, volume24h: 120, priceChange24h: 340, pairAgeDays: 0 });
     const text = checkMessage(f, scoreToken(f));
     assert.ok(text.includes('High risk'));
+  });
+});
+
+describe('tradesLine', () => {
+  it('says more people buying when buys dominate', () => {
+    const line = tradesLine(facts({ buys24h: 1240, sells24h: 890 }));
+    assert.ok(line.includes('1,240 buys vs 890 sells'));
+    assert.ok(line.includes('more people buying than selling'));
+  });
+
+  it('warns plainly when sells dominate', () => {
+    const line = tradesLine(facts({ buys24h: 890, sells24h: 1240 }));
+    assert.ok(line.includes('890 buys vs 1,240 sells'));
+    assert.ok(line.includes('more people selling than buying'));
+    assert.ok(line.includes('worth a careful look'));
+  });
+
+  it('says roughly even when buys and sells are close', () => {
+    const line = tradesLine(facts({ buys24h: 500, sells24h: 450 }));
+    assert.ok(line.includes('500 buys vs 450 sells'));
+    assert.ok(line.includes('roughly even'));
+  });
+
+  it('says no trades when Dexscreener sees none', () => {
+    const line = tradesLine(facts({ buys24h: 0, sells24h: 0 }));
+    assert.ok(line.includes('none that Dexscreener can see'));
+  });
+
+  it('appears in every check reply', () => {
+    for (const over of [
+      { buys24h: 1240, sells24h: 890 },
+      { buys24h: 100, sells24h: 900 },
+      { buys24h: 0, sells24h: 0 },
+    ]) {
+      const f = facts(over);
+      assert.ok(checkMessage(f, scoreToken(f)).includes('Trades in the last 24h:'));
+    }
   });
 });
