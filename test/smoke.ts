@@ -17,13 +17,16 @@ const TOKENS = [
 
 const dex = new DexscreenerClient();
 for (const token of TOKENS) {
+  const started = Date.now();
   const facts = await dex.bestSolanaPair(token.mint);
+  const elapsedS = ((Date.now() - started) / 1000).toFixed(1);
   if (facts === null) {
-    console.log(`${token.label}: no Solana pair found on Dexscreener`);
+    console.log(`${token.label}: no Solana pair found on Dexscreener (answered in ${elapsedS}s)`);
     continue;
   }
   const result = scoreToken(facts);
   console.log(`--- ${token.label} (${token.mint}) ---`);
+  console.log(`Dexscreener answered in ${elapsedS}s`);
   console.log(`score: ${result.score}/100 (${result.verdict})`);
   console.log(checkMessage(facts, result));
   console.log('');
