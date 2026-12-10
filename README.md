@@ -5,7 +5,7 @@ plain words — so anyone can tell a solid launch from a trap before they ape in
 
 **Status:** ✅ LIVE — try it now at [@radarssol_scanbot](https://t.me/radarssol_scanbot).
 
-Send `/start`, then `/check` with a Solana mint address — or just paste a mint on its own. Demo: BONK scored 70/100.
+Send `/start`, then `/check` with a Solana mint address, a pair address, or a Dexscreener link — or just paste any of those on its own. Demo: BONK scored 70/100.
 
 Built for [Merry Shipmas](https://merryshipmas.com) (Dec 12–19, 2026).
 
@@ -39,10 +39,18 @@ TELEGRAM_BOT_TOKEN=<your token> node src/main.ts
 | Command | What it does |
 | --- | --- |
 | `/start` | Welcome, and how to use `/check`. |
-| `/check <mint address>` | Score a Solana token and get a plain-words verdict. |
+| `/check <address or link>` | Score a Solana token and get a plain-words verdict. |
 | `/help` | The commands, and how the score works. |
 
-You can also paste a Solana mint address on its own — no command needed.
+You can also paste any of these on its own — no command needed:
+
+- a Solana mint address (the token address),
+- a Solana pair address (the address in a Dexscreener page URL),
+- a Dexscreener link, like `https://dexscreener.com/solana/<pair address>`.
+
+A pair address is resolved to its token before scoring. A Dexscreener link
+for another chain (say PulseChain) gets a plain answer that the bot only
+checks Solana tokens for now.
 
 Example:
 
@@ -73,6 +81,23 @@ are in one place and the breakdown is returned with every score):
 | FDV vs liquidity | 10 | Total value vs the money backing it — thin is risky |
 
 No token name is ever special-cased: the same function scores every mint.
+
+### What each report shows
+
+Beyond the score and its reasons, every `/check` reply shows, all from
+Dexscreener pair data:
+
+- **Volume** across 24h / 6h / 1h / 5m, and **price change** across 24h / 6h / 1h.
+- **Token age** in days, plus the date the pair was created.
+- **Trades** in the last 24h: buys vs sells, and who is winning.
+- **X (Twitter)**: the token's linked X account when Dexscreener lists one,
+  or a plain note when it doesn't — plus the project's website when one is
+  listed.
+
+A dash (—) means Dexscreener didn't report that window for this pair; the
+bot never fills in a number it doesn't have. Two fields you won't see:
+**ATH and Launch MC** — Dexscreener's public API doesn't publish them, so
+the bot can't show them and won't guess them.
 
 ### What it does NOT check
 
