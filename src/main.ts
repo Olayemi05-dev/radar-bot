@@ -70,7 +70,7 @@ async function handleUpdate(
     await checkAndReply(chatId, text, tg, dex);
     return;
   }
-  await tg.sendMessage(chatId, 'Send me a Solana token address to check, or type /help.');
+  await tg.sendMessage(chatId, "Send me a Solana mint address and I'll check it — or type /help to see what I can do.");
 }
 
 async function checkAndReply(
@@ -85,7 +85,7 @@ async function checkAndReply(
   } catch (err) {
     await tg.sendMessage(
       chatId,
-      `I could not check that token right now — Dexscreener did not answer. Try again in a minute. (${err instanceof Error ? err.message : String(err)})`,
+      `I couldn't check that token just now — Dexscreener didn't answer me. Give it a minute and try again. (${err instanceof Error ? err.message : String(err)})`,
     );
     return;
   }
