@@ -8,7 +8,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DexscreenerClient, DexscreenerError, isMintAddress, pairFacts, parseDexscreenerUrl, pickPair, type DexPair, type PairFacts } from '../src/dexscreener.ts';
-import { handleUpdate, noteCheck } from '../src/handler.ts';
+import { handleUpdate, extractInput, noteCheck } from '../src/handler.ts';
 import { JupiterClient, parseJupiterPrice } from '../src/jupiter.ts';
 import { RugCheckClient, lpLockedFor, parseRugCheckReport, type RugCheckFacts } from '../src/rugcheck.ts';
 import { scoreToken, verdictFor } from '../src/score.ts';
@@ -709,6 +709,241 @@ describe('instant checking note', () => {
       console.log = originalLog;
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('checks a CA pasted with words before it', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(
+        update('check this CA: DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263'),
+        client,
+        fakeDex(facts()),
+        path,
+        fakeRug(cleanRug()),
+        fakeJup(1.0),
+      );
+      assert.equal(sent.length, 2);
+      assert.equal(sent[0]!.text, CHECKING_TEXT);
+      assert.ok(sent[1]!.text.includes('My score:'));
+      assert.equal(readStats(path).checks, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('checks a CA pasted with words after it', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(
+        update('DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263 please check this one'),
+        client,
+        fakeDex(facts()),
+        path,
+        fakeRug(cleanRug()),
+        fakeJup(1.0),
+      );
+      assert.equal(sent.length, 2);
+      assert.ok(sent[1]!.text.includes('My score:'));
+      assert.equal(readStats(path).checks, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('checks a CA on its own line among other lines', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(
+        update('hey, what do you think of this one?\nDezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263\nlooks interesting'),
+        client,
+        fakeDex(facts()),
+        path,
+        fakeRug(cleanRug()),
+        fakeJup(1.0),
+      );
+      assert.equal(sent.length, 2);
+      assert.ok(sent[1]!.text.includes('My score:'));
+      assert.equal(readStats(path).checks, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('checks a CA given after /check with words around it', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(
+        update('/check check this CA: DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263'),
+        client,
+        fakeDex(facts()),
+        path,
+        fakeRug(cleanRug()),
+        fakeJup(1.0),
+      );
+      assert.equal(sent.length, 2);
+      assert.ok(sent[1]!.text.includes('My score:'));
+      assert.equal(readStats(path).checks, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('checks a Dexscreener URL inside a sentence', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(
+        update('have a look at this one https://dexscreener.com/solana/PairAddress11111111111111111111111111 please'),
+        client,
+        fakeDex(facts()),
+        path,
+        fakeRug(cleanRug()),
+        fakeJup(1.0),
+      );
+      assert.equal(sent.length, 2);
+      assert.ok(sent[1]!.text.includes('My score:'));
+      assert.equal(readStats(path).checks, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('answers an EVM-style address with the other-chain reply, not the hint', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(
+        update('0x1234567890abcdef1234567890abcdef12345678'),
+        client,
+        fakeDex(facts()),
+        path,
+      );
+      assert.equal(sent.length, 1);
+      assert.ok(sent[0]!.text.includes('another chain'));
+      assert.ok(sent[0]!.text.includes('only check Solana'));
+      assert.equal(readStats(path).checks, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('answers an EVM address with words around it the same way', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(
+        update('check this one please 0x1234567890abcdef1234567890abcdef12345678'),
+        client,
+        fakeDex(facts()),
+        path,
+      );
+      assert.equal(sent.length, 1);
+      assert.ok(sent[0]!.text.includes('another chain'));
+      assert.equal(readStats(path).checks, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('answers a non-Solana Dexscreener URL inside a sentence with the Solana-only reply', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(
+        update('what about this https://dexscreener.com/pulsechain/0x4dBF475509AcBecB7BE2236241205800EcF3692F ?'),
+        client,
+        fakeDex(facts()),
+        path,
+      );
+      assert.equal(sent.length, 1);
+      assert.ok(sent[0]!.text.includes('only check Solana'));
+      assert.equal(readStats(path).checks, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('still gives the hint for plain text with no address in it', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(update('hello there, how are you doing today?'), client, fakeDex(facts()), path);
+      assert.equal(sent.length, 1);
+      assert.ok(sent[0]!.text.includes("Send me a Solana mint address"));
+      assert.equal(readStats(path).checks, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('extractInput', () => {
+  const twoMint = '7jHGjfwer6d7eMjvPuHJdxpRxsQk7TDZ7BxVyHEFpump';
+  const bonkMint = 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263';
+  const evm = '0x1234567890abcdef1234567890abcdef12345678';
+
+  it('finds a bare mint', () => {
+    assert.deepEqual(extractInput(twoMint), { kind: 'solana', address: twoMint });
+  });
+
+  it('finds a mint with words before it', () => {
+    assert.deepEqual(extractInput(`check this CA: ${twoMint}`), { kind: 'solana', address: twoMint });
+  });
+
+  it('finds a mint with words after it', () => {
+    assert.deepEqual(extractInput(`${twoMint} please check this one`), { kind: 'solana', address: twoMint });
+  });
+
+  it('finds a mint on its own line among other lines', () => {
+    assert.deepEqual(extractInput(`hey, what do you think?\n${twoMint}\nlooks interesting`), {
+      kind: 'solana',
+      address: twoMint,
+    });
+  });
+
+  it('finds an EVM address, bare or with words around it', () => {
+    assert.deepEqual(extractInput(evm), { kind: 'evm', address: evm });
+    assert.deepEqual(extractInput(`check this one ${evm} please`), { kind: 'evm', address: evm });
+  });
+
+  it('finds a Dexscreener URL inside a sentence', () => {
+    assert.deepEqual(extractInput('have a look https://dexscreener.com/solana/PairAddress11111111111111111111111111 please'), {
+      kind: 'link',
+      chain: 'solana',
+      address: 'PairAddress11111111111111111111111111',
+    });
+  });
+
+  it('finds a non-Solana Dexscreener URL inside a sentence, with its chain', () => {
+    assert.deepEqual(extractInput('what about https://dexscreener.com/pulsechain/0x4dBF475509AcBecB7BE2236241205800EcF3692F ?'), {
+      kind: 'link',
+      chain: 'pulsechain',
+      address: '0x4dBF475509AcBecB7BE2236241205800EcF3692F',
+    });
+  });
+
+  it('takes the first candidate when several appear', () => {
+    assert.deepEqual(extractInput(`${twoMint} and also ${bonkMint}`), { kind: 'solana', address: twoMint });
+    assert.deepEqual(extractInput(`${evm} then ${twoMint}`), { kind: 'evm', address: evm });
+  });
+
+  it('strips punctuation left around a pasted address', () => {
+    assert.deepEqual(extractInput(`${twoMint}.`), { kind: 'solana', address: twoMint });
+    assert.deepEqual(extractInput(`(check ${twoMint})`), { kind: 'solana', address: twoMint });
+    assert.deepEqual(extractInput('see https://dexscreener.com/solana/PairAddress11111111111111111111111111.'), {
+      kind: 'link',
+      chain: 'solana',
+      address: 'PairAddress11111111111111111111111111',
+    });
+  });
+
+  it('returns null for plain text with no address in it', () => {
+    assert.equal(extractInput('hello there, how are you doing today?'), null);
+    assert.equal(extractInput(''), null);
   });
 });
 
