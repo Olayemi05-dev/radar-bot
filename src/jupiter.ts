@@ -155,6 +155,60 @@ export class JupiterClient {
   }
 
   /**
+   * Everything Jupiter knows about several mints at once — one request
+   * for the whole list, so a five-token feed never trips the keyless
+   * 0.5 req/s limit with five calls at once. Every requested mint gets
+   * an entry in the map (null when Jupiter lists nothing for it).
+   * Results are cached per mint for 60 seconds, so a later /check of
+   * the same mint reuses them. A timeout, a 429 or any other failure
+   * throws a JupiterError — the caller falls back to one call per token
+   * instead of failing the whole feed.
+   */
+  async getTokenInfos(mints: string[]): Promise<Map<string, JupiterTokenInfo | null>> {
+    const keys = mints.map((m) => m.trim()).filter((m) => m !== '');
+    const out = new Map<string, JupiterTokenInfo | null>();
+    const missing: string[] = [];
+    for (const key of keys) {
+      const hit = this.cache.get(key);
+      if (hit !== undefined && Date.now() - hit.at < CACHE_TTL_MS) {
+        out.set(key, hit.info);
+      } else {
+        missing.push(key);
+      }
+    }
+    if (missing.length === 0) return out;
+
+    await this.throttle();
+    let res: Response;
+    try {
+      res = await this.fetchImpl(`${API_BASE}/price/v3?ids=${missing.map(encodeURIComponent).join(',')}`, {
+        headers: { accept: 'application/json' },
+        signal: AbortSignal.timeout(this.fetchTimeoutMs),
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw new JupiterError(`Jupiter did not answer within ${this.fetchTimeoutMs / 1000}s`);
+      }
+      throw new JupiterError(`could not reach Jupiter: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (!res.ok) {
+      throw new JupiterError(`Jupiter answered ${res.status}`);
+    }
+    let data: unknown;
+    try {
+      data = await res.json();
+    } catch {
+      throw new JupiterError('Jupiter answered with something that is not JSON');
+    }
+    for (const key of missing) {
+      const info = parseJupiterTokenInfo(data, key);
+      this.cache.set(key, { at: Date.now(), info });
+      out.set(key, info);
+    }
+    return out;
+  }
+
+  /**
    * The live USD price for a mint, or null when Jupiter lists no price
    * for it. A timeout, a 429 or any other failure throws a JupiterError,
    * and the caller answers without the second price instead of failing
