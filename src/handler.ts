@@ -9,7 +9,7 @@
 // only for real checks — /start, /help, bad addresses and non-Solana links
 // get their single reply without it.
 
-import { DexscreenerClient, isMintAddress, parseDexscreenerUrl, pickPair } from './dexscreener.ts';
+import { DexscreenerClient, isEvmAddress, isMintAddress, parseDexscreenerUrl, pickPair } from './dexscreener.ts';
 import { JupiterClient } from './jupiter.ts';
 import { RugCheckClient, lpLockedFor } from './rugcheck.ts';
 import { scoreToken } from './score.ts';
@@ -22,6 +22,7 @@ import {
   START_TEXT,
   UNKNOWN_COMMAND_TEXT,
   checkMessage,
+  evmAddressMessage,
   nonSolanaMessage,
   notFoundMessage,
   type SafetyExtras,
@@ -70,11 +71,45 @@ export async function handleUpdate(
 }
 
 /**
+ * The checkable thing found inside a message, if any: a Dexscreener link,
+ * an EVM-style address, or a Solana mint/pair address.
+ */
+export type ExtractedInput =
+  | { kind: 'link'; chain: string; address: string }
+  | { kind: 'evm'; address: string }
+  | { kind: 'solana'; address: string };
+
+/**
+ * Find the first checkable thing inside a message that is not, as a whole,
+ * a link or an address — a CA pasted with words around it ("check this CA:
+ * <mint>"), a CA on its own line among other lines, or an EVM-style
+ * address. Tokens are scanned in the order they appear, so the first
+ * candidate wins. A Dexscreener URL wins over the address inside it, so a
+ * non-Solana link still gets its "Solana only" answer. Punctuation people
+ * leave around a pasted address (a trailing full stop, quotes, brackets)
+ * is stripped first. Plain text with no address in it returns null.
+ */
+export function extractInput(text: string): ExtractedInput | null {
+  for (const rawToken of text.split(/\s+/)) {
+    const token = rawToken.replace(/^[([{<"']+/, '').replace(/[)\]}>"'.,;:!?]+$/, '');
+    if (token === '') continue;
+    const link = parseDexscreenerUrl(token);
+    if (link !== null) return { kind: 'link', chain: link.chain, address: link.address };
+    if (isEvmAddress(token)) return { kind: 'evm', address: token };
+    if (isMintAddress(token)) return { kind: 'solana', address: token };
+  }
+  return null;
+}
+
+/**
  * Turn pasted text into a check. Accepts a Dexscreener link, a mint address
  * or a pair address. A link for another chain gets a plain "Solana only"
- * answer instead of a score. When `bare` is true (no /check typed), text
- * that is none of those gets the short hint rather than the full bad-address
- * reply.
+ * answer instead of a score. An EVM-style address gets a plain
+ * "another chain" answer. When the whole text is none of those, the
+ * message is scanned for an address inside it — a CA pasted with words
+ * around it still gets checked. When `bare` is true (no /check typed),
+ * text with nothing checkable in it gets the short hint rather than the
+ * full bad-address reply.
  */
 async function resolveAndCheck(
   chatId: number,
@@ -98,6 +133,27 @@ async function resolveAndCheck(
   }
   if (isMintAddress(trimmed)) {
     await checkAndReply(chatId, trimmed, tg, dex, statsPath, rug, jup);
+    return;
+  }
+  if (isEvmAddress(trimmed)) {
+    await tg.sendMessage(chatId, evmAddressMessage(trimmed));
+    return;
+  }
+  const found = extractInput(trimmed);
+  if (found !== null) {
+    if (found.kind === 'link') {
+      if (found.chain !== 'solana') {
+        await tg.sendMessage(chatId, nonSolanaMessage(found.chain));
+        return;
+      }
+      await checkAndReply(chatId, found.address, tg, dex, statsPath, rug, jup);
+      return;
+    }
+    if (found.kind === 'evm') {
+      await tg.sendMessage(chatId, evmAddressMessage(found.address));
+      return;
+    }
+    await checkAndReply(chatId, found.address, tg, dex, statsPath, rug, jup);
     return;
   }
   await tg.sendMessage(
