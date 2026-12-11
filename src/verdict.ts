@@ -10,6 +10,7 @@
 
 import type { PairFacts } from './dexscreener.ts';
 import { SCORE_MODEL, type TokenScore, type Verdict } from './score.ts';
+import { type WatchAlertReason, type WatchedEntry } from './watchlists.ts';
 
 const usd = (n: number): string => `$${Math.round(n).toLocaleString('en-US')}`;
 
@@ -103,6 +104,8 @@ export const START_TEXT = [
   '',
   'Or type /new to see the newest Solana launches.',
   '',
+  'Or type /watch followed by a mint to follow a token — I’ll ping you here if its price moves 20% or its score moves 10 points.',
+  '',
   'Type /help any time to see everything I can do.',
 ].join('\n');
 
@@ -111,6 +114,9 @@ export const HELP_TEXT = [
   '',
   '/check <mint address> — a full read on a Solana token: my score, the reasons behind it, and what trading looked like over the last 24 hours.',
   '/new — the 5 newest Solana launches, each with a quick read and the mint to paste for a full check.',
+  '/watch <mint address> — follow a token in this chat. I’ll ping you here if its price moves 20% either way, its score moves 10 points, or it newly reaches 70. Up to 10 tokens per chat.',
+  '/unwatch <mint address> — stop following a token.',
+  '/watchlist — what this chat follows, each with its last price and score.',
   '/start — a quick hello, and how to use me.',
   '/help — this list.',
   '',
@@ -460,6 +466,118 @@ export function evmAddressMessage(address: string): string {
     '',
     "If the token also trades on Solana, paste me its Solana mint address, a Solana pair address, or a Dexscreener link from the solana pages and I'll get straight to it.",
   ].join('\n');
+}
+
+export const WATCH_USAGE_TEXT = [
+  'To watch a token, send /watch followed by a Solana mint address, a pair address, or a Dexscreener link — like this:',
+  '/watch DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263',
+  '',
+  "I'll ping you here if its price moves 20% either way or its score moves 10 points.",
+].join('\n');
+
+/** Reply when /watch names a token Dexscreener has no pair for and Jupiter/RugCheck don't know either. */
+export function watchNotFoundMessage(input: string): string {
+  return `I couldn't find that token anywhere — no Solana trading pair for ${input} on Dexscreener, and neither Jupiter nor RugCheck know it either. If it only just launched, give it a little time and try /watch again.`;
+}
+
+/** Confirmation when a token joins the chat's watchlist. */
+export function watchAddedMessage(name: string, symbol: string, priceUsd: number | null, score: number | null): string {
+  const label = symbol === '' ? name : `${name} (${symbol})`;
+  const priceBit = priceUsd === null ? 'no price listed yet' : fmtPrice(priceUsd);
+  const scoreBit = score === null ? 'no pool to score yet' : `score ${score}/100`;
+  return [
+    `👀 Watching ${label} — ${priceBit}, ${scoreBit}.`,
+    '',
+    "I'll ping you here if the price moves 20% either way or the score moves 10 points. Send /unwatch followed by the mint to stop following it.",
+  ].join('\n');
+}
+
+/** Reply when /watch names a token the chat already follows. */
+export function watchAlreadyMessage(name: string, symbol: string): string {
+  const label = symbol === '' ? name : `${name} (${symbol})`;
+  return `You're already watching ${label} — nothing changed. /watchlist shows everything you're following.`;
+}
+
+/** Reply when a chat already follows the maximum number of tokens. */
+export function watchFullMessage(limit: number): string {
+  return `Your watchlist is full — ${limit} tokens is the most I follow in one chat. /unwatch one first, then add the new one.`;
+}
+
+/** Confirmation when a token leaves the chat's watchlist. */
+export function watchRemovedMessage(name: string, symbol: string): string {
+  const label = symbol === '' ? name : `${name} (${symbol})`;
+  return `Stopped watching ${label} — I won't ping you about it any more.`;
+}
+
+/** Reply when /unwatch names a token the chat doesn't follow. */
+export const WATCH_NOT_ON_LIST_TEXT =
+  "That token isn't on your watchlist — /watchlist shows what you're following.";
+
+/** Reply when /watchlist is asked in a chat that follows nothing. */
+export const WATCHLIST_EMPTY_TEXT =
+  "You're not watching any tokens yet — /watch followed by a mint starts following one, and I'll ping you here if its price moves 20% or its score moves 10 points.";
+
+/**
+ * The /watchlist reply: what the chat follows, each with the price and
+ * score the poller last saw (refreshed every few minutes), and the mint
+ * so it can be unwatched. A token with no pool yet shows that plainly
+ * instead of a score.
+ */
+export function watchlistMessage(entries: WatchedEntry[]): string {
+  if (entries.length === 0) return WATCHLIST_EMPTY_TEXT;
+  const lines: string[] = [];
+  lines.push('👀 Your watchlist');
+  lines.push('');
+  entries.forEach((entry, i) => {
+    const label = entry.symbol === '' ? entry.name : `${entry.name} (${entry.symbol})`;
+    const priceBit = entry.priceUsd === null ? 'price unknown' : `💲 ${fmtPrice(entry.priceUsd)}`;
+    const scoreBit = entry.score === null ? 'no pool yet' : `${entry.score}/100`;
+    lines.push(`${i + 1}. ${label} — ${scoreBit} · ${priceBit}`);
+    lines.push(`   ${entry.mint}`);
+  });
+  lines.push('');
+  lines.push(
+    "Prices and scores refresh every few minutes. I'll ping you here if a price moves 20% or a score moves 10 points — /unwatch followed by a mint stops following one.",
+  );
+  const text = lines.join('\n');
+  return text.length > 4000 ? `${text.slice(0, 3997)}...` : text;
+}
+
+/**
+ * One watchlist alert: what moved, and by how much. The price line
+ * always says which way and how far; the score line says the same, and
+ * a token newly reaching solid gets its own line. The mint is included
+ * so the reader knows exactly which token moved.
+ */
+export function watchAlertMessage(
+  name: string,
+  symbol: string,
+  mint: string,
+  reasons: WatchAlertReason[],
+): string {
+  const label = symbol === '' ? name : `${name} (${symbol})`;
+  const lines: string[] = [`🔔 ${label} moved`];
+  for (const reason of reasons) {
+    if (reason.kind === 'price') {
+      const direction = reason.pct >= 0 ? 'up' : 'down';
+      const pct = Math.abs(reason.pct);
+      const pctText = pct >= 10 ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`;
+      lines.push(
+        `💲 Price: ${fmtPrice(reason.to)} — ${direction} ${pctText} from ${fmtPrice(reason.from)}.`,
+      );
+    } else if (reason.kind === 'score') {
+      const direction = reason.to > reason.from ? 'up' : 'down';
+      const points = Math.abs(reason.to - reason.from);
+      lines.push(`📊 Score: ${reason.to}/100 — ${direction} ${points} point${points === 1 ? '' : 's'} from ${reason.from}.`);
+    } else {
+      lines.push(`📊 Score: ${reason.score}/100 — just crossed into solid territory.`);
+    }
+  }
+  lines.push('');
+  lines.push(`Mint: ${mint}`);
+  lines.push('Paste the mint for a full /check if you want the whole read.');
+  const text = lines.join('\n');
+  return text.length > 4000 ? `${text.slice(0, 3997)}...` : text;
 }
 
 export const BAD_ADDRESS_TEXT = [
