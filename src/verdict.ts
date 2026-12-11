@@ -279,6 +279,15 @@ export function nonSolanaMessage(chain: string): string {
   ].join('\n');
 }
 
+/** Reply when a pasted address is an EVM-style (0x) address, not a Solana one. */
+export function evmAddressMessage(address: string): string {
+  return [
+    `That address ${address} looks like it's from another chain — the 0x at the start is the giveaway, that's how Ethereum and PulseChain addresses look — and I only check Solana tokens for now, so I can't score it for you.`,
+    '',
+    "If the token also trades on Solana, paste me its Solana mint address, a Solana pair address, or a Dexscreener link from the solana pages and I'll get straight to it.",
+  ].join('\n');
+}
+
 export const BAD_ADDRESS_TEXT = [
   "That doesn't look like something I can check — I need a Solana mint address, a pair address, or a Dexscreener link. An address is usually a long string of letters and numbers, 32 to 44 characters.",
   '',
