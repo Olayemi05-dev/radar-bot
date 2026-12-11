@@ -6,6 +6,7 @@
 // Commands:
 //   /start            welcome + how to use /check
 //   /check <input>    score a Solana token, plain-words verdict
+//   /new              the 5 newest Solana launches, each with a quick read
 //   /help             the commands
 // A bare input is treated as /check. An input is a Solana mint address, a
 // Solana pair address, or a Dexscreener link — a pair address is resolved
@@ -24,6 +25,7 @@ import { readConfig } from './config.ts';
 import { DexscreenerClient } from './dexscreener.ts';
 import { handleUpdate } from './handler.ts';
 import { JupiterClient } from './jupiter.ts';
+import { LaunchesClient } from './launches.ts';
 import { RugCheckClient } from './rugcheck.ts';
 import { TelegramClient, type TelegramUpdate } from './telegram.ts';
 import { startWatch } from './watch.ts';
@@ -37,6 +39,7 @@ async function main(): Promise<void> {
   const dex = new DexscreenerClient();
   const rug = new RugCheckClient();
   const jup = new JupiterClient();
+  const launches = new LaunchesClient();
 
   const me = await tg.getMe();
   console.log(`radar-bot: connected as @${me.username ?? 'unknown'} (id ${me.id})`);
@@ -73,7 +76,7 @@ async function main(): Promise<void> {
     for (const update of updates) {
       offset = Math.max(offset, update.update_id + 1);
       try {
-        await handleUpdate(update, tg, dex, undefined, rug, jup);
+        await handleUpdate(update, tg, dex, undefined, rug, jup, launches);
       } catch (err) {
         console.error(`radar-bot: update ${update.update_id} failed: ${err instanceof Error ? err.message : String(err)}`);
       }
