@@ -17,6 +17,12 @@ import { scoreToken, type TokenScore } from './score.ts';
 import { recordCheck } from './stats.ts';
 import { TelegramClient, type TelegramUpdate } from './telegram.ts';
 import {
+  alertReasons,
+  MAX_WATCHED_PER_CHAT,
+  WATCHLIST_POLL_INTERVAL_MS,
+  WatchlistStore,
+} from './watchlists.ts';
+import {
   BAD_ADDRESS_TEXT,
   CHECKING_TEXT,
   HELP_TEXT,
@@ -25,12 +31,21 @@ import {
   NEW_CHECKING_TEXT,
   START_TEXT,
   UNKNOWN_COMMAND_TEXT,
+  WATCH_NOT_ON_LIST_TEXT,
+  WATCH_USAGE_TEXT,
   checkMessage,
   evmAddressMessage,
   fallbackMessage,
   launchesMessage,
   nonSolanaMessage,
   notFoundMessage,
+  watchAddedMessage,
+  watchAlertMessage,
+  watchAlreadyMessage,
+  watchFullMessage,
+  watchNotFoundMessage,
+  watchRemovedMessage,
+  watchlistMessage,
   type FallbackExtras,
   type LaunchEntry,
   type SafetyExtras,
@@ -44,6 +59,7 @@ export async function handleUpdate(
   rug: RugCheckClient = new RugCheckClient(),
   jup: JupiterClient = new JupiterClient(),
   launches: LaunchesClient = new LaunchesClient(),
+  watchlists: WatchlistStore = new WatchlistStore(),
 ): Promise<void> {
   const message = update.message;
   if (message === undefined || message.text === undefined) return;
@@ -64,6 +80,18 @@ export async function handleUpdate(
   }
   if (command === '/new') {
     await newLaunches(chatId, tg, dex, rug, jup, launches);
+    return;
+  }
+  if (command === '/watch') {
+    await watchCommand(chatId, arg, tg, dex, rug, jup, watchlists);
+    return;
+  }
+  if (command === '/unwatch') {
+    await unwatchCommand(chatId, arg, tg, dex, rug, jup, watchlists);
+    return;
+  }
+  if (command === '/watchlist') {
+    await tg.sendMessage(chatId, watchlistMessage(watchlists.list(chatId)));
     return;
   }
   if (command === '/check') {
@@ -175,6 +203,269 @@ async function resolveAndCheck(
       ? "Send me a Solana mint address, a pair address or a Dexscreener link and I'll check it — or type /help to see what I can do."
       : BAD_ADDRESS_TEXT,
   );
+}
+
+/**
+ * What /watch and /unwatch found inside their argument: a Solana
+ * address with its full check outcome, an EVM address, a non-Solana
+ * link, or nothing checkable at all. A pair address or a Dexscreener
+ * link is resolved through the normal check pipeline, so the mint it
+ * belongs to is what gets watched — never the pair address itself.
+ */
+type ResolvedWatchInput =
+  | { kind: 'solana'; address: string; outcome: CheckOutcome }
+  | { kind: 'evm'; address: string }
+  | { kind: 'non-solana'; chain: string }
+  | { kind: 'none' };
+
+async function resolveWatchInput(
+  arg: string,
+  dex: DexscreenerClient,
+  rug: RugCheckClient,
+  jup: JupiterClient,
+): Promise<ResolvedWatchInput> {
+  const trimmed = arg.trim();
+  const link = parseDexscreenerUrl(trimmed);
+  if (link !== null) {
+    if (link.chain !== 'solana') return { kind: 'non-solana', chain: link.chain };
+    return { kind: 'solana', address: link.address, outcome: await checkToken(link.address, dex, rug, jup) };
+  }
+  if (isMintAddress(trimmed)) {
+    return { kind: 'solana', address: trimmed, outcome: await checkToken(trimmed, dex, rug, jup) };
+  }
+  if (isEvmAddress(trimmed)) return { kind: 'evm', address: trimmed };
+  const found = extractInput(trimmed);
+  if (found === null) return { kind: 'none' };
+  if (found.kind === 'link') {
+    if (found.chain !== 'solana') return { kind: 'non-solana', chain: found.chain };
+    return { kind: 'solana', address: found.address, outcome: await checkToken(found.address, dex, rug, jup) };
+  }
+  if (found.kind === 'evm') return { kind: 'evm', address: found.address };
+  return { kind: 'solana', address: found.address, outcome: await checkToken(found.address, dex, rug, jup) };
+}
+
+/**
+ * /watch <mint | pair | link>: follow a token in this chat. The
+ * baseline for alerts is the price and score right now, so the first
+ * alert only ever fires on a real move after this moment. A watch
+ * never counts on the private check counter.
+ */
+async function watchCommand(
+  chatId: number,
+  arg: string,
+  tg: TelegramClient,
+  dex: DexscreenerClient,
+  rug: RugCheckClient,
+  jup: JupiterClient,
+  watchlists: WatchlistStore,
+): Promise<void> {
+  if (arg === '') {
+    await tg.sendMessage(chatId, WATCH_USAGE_TEXT);
+    return;
+  }
+  const resolved = await resolveWatchInput(arg, dex, rug, jup);
+  if (resolved.kind === 'evm') {
+    await tg.sendMessage(chatId, evmAddressMessage(resolved.address));
+    return;
+  }
+  if (resolved.kind === 'non-solana') {
+    await tg.sendMessage(chatId, nonSolanaMessage(resolved.chain));
+    return;
+  }
+  if (resolved.kind === 'none') {
+    await tg.sendMessage(chatId, BAD_ADDRESS_TEXT);
+    return;
+  }
+  const outcome = resolved.outcome;
+  if (outcome.kind === 'error') {
+    await tg.sendMessage(
+      chatId,
+      `I couldn't check that token just now — Dexscreener didn't answer me. Give it a minute and try /watch again. (${outcome.message})`,
+    );
+    return;
+  }
+  if (outcome.kind === 'not-found') {
+    await tg.sendMessage(chatId, watchNotFoundMessage(resolved.address));
+    return;
+  }
+  // The mint is what gets watched: a pair address resolves to its
+  // token here, so the same token watched twice by different addresses
+  // is still one entry.
+  const mint = outcome.kind === 'scored' ? outcome.facts.tokenMint : resolved.address;
+  const name = outcome.kind === 'scored' ? outcome.facts.tokenName : mint;
+  const symbol = outcome.kind === 'scored' ? outcome.facts.tokenSymbol : '';
+  const priceUsd = outcome.kind === 'scored' ? outcome.facts.priceUsd : outcome.extras.jupiterPrice;
+  const score = outcome.kind === 'scored' ? outcome.result.score : null;
+  const added = watchlists.add(chatId, mint, {
+    name,
+    symbol,
+    priceUsd,
+    score,
+    addedAt: new Date().toISOString(),
+  });
+  if (added === 'duplicate') {
+    await tg.sendMessage(chatId, watchAlreadyMessage(name, symbol));
+    return;
+  }
+  if (added === 'full') {
+    await tg.sendMessage(chatId, watchFullMessage(MAX_WATCHED_PER_CHAT));
+    return;
+  }
+  await tg.sendMessage(chatId, watchAddedMessage(name, symbol, priceUsd, score));
+}
+
+/**
+ * /unwatch <mint | pair | link>: stop following a token in this chat.
+ * The address as given is tried first — no network call when it is
+ * already the mint — and only then resolved through the check pipeline
+ * (a pair address watched as its token must unwatch by that token).
+ */
+async function unwatchCommand(
+  chatId: number,
+  arg: string,
+  tg: TelegramClient,
+  dex: DexscreenerClient,
+  rug: RugCheckClient,
+  jup: JupiterClient,
+  watchlists: WatchlistStore,
+): Promise<void> {
+  if (arg === '') {
+    await tg.sendMessage(chatId, WATCH_USAGE_TEXT);
+    return;
+  }
+  const trimmed = arg.trim();
+  let candidate: string | null = null;
+  const link = parseDexscreenerUrl(trimmed);
+  if (link !== null) {
+    if (link.chain !== 'solana') {
+      await tg.sendMessage(chatId, nonSolanaMessage(link.chain));
+      return;
+    }
+    candidate = link.address;
+  } else if (isMintAddress(trimmed)) {
+    candidate = trimmed;
+  } else if (isEvmAddress(trimmed)) {
+    await tg.sendMessage(chatId, evmAddressMessage(trimmed));
+    return;
+  } else {
+    const found = extractInput(trimmed);
+    if (found === null) {
+      await tg.sendMessage(chatId, BAD_ADDRESS_TEXT);
+      return;
+    }
+    if (found.kind === 'link') {
+      if (found.chain !== 'solana') {
+        await tg.sendMessage(chatId, nonSolanaMessage(found.chain));
+        return;
+      }
+      candidate = found.address;
+    } else if (found.kind === 'evm') {
+      await tg.sendMessage(chatId, evmAddressMessage(found.address));
+      return;
+    } else {
+      candidate = found.address;
+    }
+  }
+  const direct = watchlists.remove(chatId, candidate);
+  if (direct !== null) {
+    await tg.sendMessage(chatId, watchRemovedMessage(direct.name, direct.symbol));
+    return;
+  }
+  // Not followed under that address — it may be a pair address, so
+  // resolve it to its token and try that mint instead.
+  const outcome = await checkToken(candidate, dex, rug, jup);
+  if (outcome.kind === 'scored') {
+    const resolved = watchlists.remove(chatId, outcome.facts.tokenMint);
+    if (resolved !== null) {
+      await tg.sendMessage(chatId, watchRemovedMessage(resolved.name, resolved.symbol));
+      return;
+    }
+  }
+  await tg.sendMessage(chatId, WATCH_NOT_ON_LIST_TEXT);
+}
+
+/**
+ * One watchlist round: re-check every token every chat follows, one at
+ * a time, through the same pipeline as /check. A token is alerted on
+ * when its price or score moved enough since the last seen values, or
+ * its score newly reached solid — and the stored values are then
+ * updated, so the same move never alerts twice. A token the sources
+ * cannot read this round is skipped and retried next round; a failed
+ * alert send keeps the old baseline so the alert is retried too. A
+ * round never throws: one bad token or chat must never silence the
+ * rest, and the poller must never crash the bot.
+ */
+export async function pollWatchlistsOnce(
+  watchlists: WatchlistStore,
+  tg: TelegramClient,
+  dex: DexscreenerClient,
+  rug: RugCheckClient,
+  jup: JupiterClient,
+): Promise<{ checked: number; alerted: number }> {
+  let checked = 0;
+  let alerted = 0;
+  const all = watchlists.all();
+  for (const [chatId, tokens] of Object.entries(all)) {
+    for (const [mint, last] of Object.entries(tokens)) {
+      let outcome: CheckOutcome;
+      try {
+        outcome = await checkToken(mint, dex, rug, jup);
+      } catch (err) {
+        console.error(
+          `radar-bot: watchlist check for ${mint} failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        continue;
+      }
+      checked++;
+      if (outcome.kind === 'error' || outcome.kind === 'not-found') continue;
+      const current =
+        outcome.kind === 'scored'
+          ? {
+              name: outcome.facts.tokenName,
+              symbol: outcome.facts.tokenSymbol,
+              priceUsd: outcome.facts.priceUsd,
+              score: outcome.result.score,
+            }
+          : { name: last.name, symbol: last.symbol, priceUsd: outcome.extras.jupiterPrice, score: null };
+      const reasons = alertReasons(last, current);
+      if (reasons.length > 0) {
+        try {
+          await tg.sendMessage(Number(chatId), watchAlertMessage(current.name, current.symbol, mint, reasons));
+          alerted++;
+        } catch (err) {
+          console.error(
+            `radar-bot: watchlist alert to ${chatId} failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          continue; // keep the old baseline so the alert is retried next round
+        }
+      }
+      watchlists.updateSeen(Number(chatId), mint, {
+        name: current.name,
+        symbol: current.symbol,
+        priceUsd: current.priceUsd,
+        score: current.score,
+      });
+    }
+  }
+  return { checked, alerted };
+}
+
+/** Start the watchlist poller: one round every WATCHLIST_POLL_INTERVAL_MS, unref'd so it never keeps the bot alive on its own. */
+export function startWatchlistPoller(
+  watchlists: WatchlistStore,
+  tg: TelegramClient,
+  dex: DexscreenerClient,
+  rug: RugCheckClient,
+  jup: JupiterClient,
+  intervalMs: number = WATCHLIST_POLL_INTERVAL_MS,
+): NodeJS.Timeout {
+  const timer = setInterval(() => {
+    void pollWatchlistsOnce(watchlists, tg, dex, rug, jup).catch((err: unknown) => {
+      console.error(`radar-bot: watchlist round failed: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  }, intervalMs);
+  timer.unref();
+  return timer;
 }
 
 /**
