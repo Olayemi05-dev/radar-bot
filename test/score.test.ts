@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DexscreenerClient, DexscreenerError, isMintAddress, pairFacts, parseDexscreenerUrl, pickPair, type DexPair, type PairFacts } from '../src/dexscreener.ts';
 import { handleUpdate, extractInput, noteCheck } from '../src/handler.ts';
-import { JupiterClient, parseJupiterPrice } from '../src/jupiter.ts';
+import { JupiterClient, parseJupiterPrice, parseJupiterTokenInfo, type JupiterTokenInfo } from '../src/jupiter.ts';
 import { RugCheckClient, lpLockedFor, parseRugCheckReport, type RugCheckFacts } from '../src/rugcheck.ts';
 import { scoreToken, verdictFor } from '../src/score.ts';
 import { readStats, recordCheck } from '../src/stats.ts';
@@ -17,11 +17,13 @@ import { TelegramClient, TelegramError } from '../src/telegram.ts';
 import {
   CHECKING_TEXT,
   checkMessage,
+  fallbackMessage,
   nonSolanaMessage,
   notFoundMessage,
   safetyLines,
   socialsLines,
   tradesLine,
+  type FallbackExtras,
   type SafetyExtras,
 } from '../src/verdict.ts';
 
@@ -567,11 +569,18 @@ describe('instant checking note', () => {
     } as unknown as RugCheckClient;
   }
 
-  function fakeJup(price: number | null, err?: Error): JupiterClient {
+  function fakeJup(price: number | null, err?: Error, info?: JupiterTokenInfo | null): JupiterClient {
     return {
       getPrice: async () => {
         if (err !== undefined) throw err;
         return price;
+      },
+      getTokenInfo: async () => {
+        if (err !== undefined) throw err;
+        if (info !== undefined) return info;
+        return price === null
+          ? null
+          : { price, liquidity: null, createdAtMs: null, launchpad: null };
       },
     } as unknown as JupiterClient;
   }
@@ -624,8 +633,10 @@ describe('instant checking note', () => {
         client,
         fakeDex(null),
         path,
-        fakeRug(cleanRug()),
-        fakeJup(1.0),
+        // Neither source knows this token: RugCheck has no report and
+        // Jupiter lists no price, so the not-found reply is the answer.
+        fakeRug(null),
+        fakeJup(null),
       );
       assert.equal(sent.length, 2);
       assert.equal(sent[0]!.text, CHECKING_TEXT);
@@ -1514,6 +1525,258 @@ describe('handler with RugCheck and Jupiter', () => {
       assert.ok(sent[1]!.text.includes('Price: $0.001412'), `reply showed the wrong price: ${sent[1]!.text}`);
       assert.ok(!sent[1]!.text.includes('$6.78'), 'the nonsense MM price must never appear');
       assert.ok(sent[1]!.text.includes("didn't match the biggest pool's price"));
+      assert.equal(readStats(path).checks, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('parseJupiterTokenInfo', () => {
+  const jmail = '7tTKc4aSsiYzQVcusCrANqNwHd6nKXqQTc4pDp84pump';
+  // The live v3 reply for Jmail (2026-12-11): Dexscreener has no pair for
+  // it, but Jupiter lists a price, liquidity, created date and launchpad.
+  const reply = {
+    [jmail]: {
+      usdPrice: 0.000001931243155251678,
+      liquidity: 1721.2395388479292,
+      createdAt: '2025-11-21T15:31:51Z',
+      blockId: 474308100,
+      decimals: 6,
+      launchpad: 'pump.fun',
+    },
+  };
+
+  it('reads price, liquidity, created date and launchpad from the live shape', () => {
+    const info = parseJupiterTokenInfo(reply, jmail);
+    assert.notEqual(info, null);
+    assert.equal(info!.price, 0.000001931243155251678);
+    assert.equal(info!.liquidity, 1721.2395388479292);
+    assert.equal(info!.createdAtMs, Date.parse('2025-11-21T15:31:51Z'));
+    assert.equal(info!.launchpad, 'pump.fun');
+  });
+
+  it('returns null when Jupiter lists no entry for the mint', () => {
+    assert.equal(parseJupiterTokenInfo(reply, 'UnknownMint111111111111111111111111111'), null);
+    assert.equal(parseJupiterTokenInfo({ data: {} }, jmail), null);
+    assert.equal(parseJupiterTokenInfo({}, jmail), null);
+  });
+
+  it('tolerates a data wrapper and a price field, and nulls bad fields', () => {
+    const info = parseJupiterTokenInfo({ data: { [jmail]: { price: 0.00141, createdAt: 'not a date' } } }, jmail);
+    assert.notEqual(info, null);
+    assert.equal(info!.price, 0.00141);
+    assert.equal(info!.liquidity, null);
+    assert.equal(info!.createdAtMs, null);
+    assert.equal(info!.launchpad, null);
+  });
+
+  it('keeps parseJupiterPrice reading the same price', () => {
+    assert.equal(parseJupiterPrice(reply, jmail), 0.000001931243155251678);
+  });
+});
+
+describe('fallbackMessage', () => {
+  const jmail = '7tTKc4aSsiYzQVcusCrANqNwHd6nKXqQTc4pDp84pump';
+
+  function fullExtras(over: Partial<FallbackExtras> = {}): FallbackExtras {
+    return {
+      jupiterPrice: 0.00000193,
+      jupiterError: false,
+      jupiterLiquidity: 1721,
+      jupiterCreatedAtMs: Date.parse('2025-11-21T15:31:51Z'),
+      jupiterLaunchpad: 'pump.fun',
+      rugState: 'ok',
+      riskScore: 1,
+      riskNames: [],
+      riskDanger: false,
+      mintAuthorityLive: false,
+      freezeAuthorityLive: false,
+      topHolderPct: 4.2,
+      holders: 17341,
+      ...over,
+    };
+  }
+
+  it('shows the Jupiter numbers and the RugCheck read, and no score', () => {
+    const text = fallbackMessage(jmail, fullExtras());
+    assert.ok(text.includes('Dexscreener has no trading pair'), text);
+    assert.ok(text.includes('Price (Jupiter): $0.00000193'), text);
+    assert.ok(text.includes('Liquidity (Jupiter): $1,721'), text);
+    assert.ok(text.includes('created 21 Nov 2025'), text);
+    assert.ok(text.includes('launched on pump.fun'), text);
+    assert.ok(text.includes('Safety check (RugCheck): risk 1/100 — no red flags'), text);
+    assert.ok(text.includes('Mint and freeze authority are both gone'), text);
+    assert.ok(text.includes("can't give you a score out of 100"), text);
+    assert.ok(!text.includes('My score:'), 'a fallback reply must never carry a score');
+  });
+
+  it('says plainly when RugCheck has no report', () => {
+    const text = fallbackMessage(jmail, fullExtras({ rugState: 'not-found', riskScore: null }));
+    assert.ok(text.includes('RugCheck has no report for this token yet'), text);
+    assert.ok(text.includes('Price (Jupiter): $0.00000193'), text);
+  });
+
+  it('says plainly when Jupiter did not answer', () => {
+    const text = fallbackMessage(jmail, fullExtras({ jupiterPrice: null, jupiterError: true, jupiterLiquidity: null, jupiterCreatedAtMs: null, jupiterLaunchpad: null }));
+    assert.ok(text.includes("Jupiter didn't answer this time"), text);
+    assert.ok(text.includes('risk 1/100'), text);
+  });
+
+  it('says plainly when Jupiter lists no price', () => {
+    const text = fallbackMessage(jmail, fullExtras({ jupiterPrice: null, jupiterLiquidity: 1721 }));
+    assert.ok(text.includes('Jupiter lists no price for this token'), text);
+    assert.ok(text.includes('Liquidity (Jupiter): $1,721'), text);
+  });
+});
+
+describe('Dexscreener-empty fallback', () => {
+  function tmpStatsPath(): { dir: string; path: string } {
+    const dir = mkdtempSync(join(tmpdir(), 'radar-bot-fallback-'));
+    return { dir, path: join(dir, 'stats.json') };
+  }
+
+  function fakeTelegram(): { sent: { chatId: number; text: string }[]; client: TelegramClient } {
+    const sent: { chatId: number; text: string }[] = [];
+    const client = {
+      sendMessage: async (chatId: number, text: string) => {
+        sent.push({ chatId, text });
+      },
+    } as unknown as TelegramClient;
+    return { sent, client };
+  }
+
+  function fakeDexEmpty(): DexscreenerClient {
+    return { solanaPairs: async () => null } as unknown as DexscreenerClient;
+  }
+
+  function fakeRug(report: RugCheckFacts | null, err?: Error): RugCheckClient {
+    return {
+      getReport: async () => {
+        if (err !== undefined) throw err;
+        return report;
+      },
+    } as unknown as RugCheckClient;
+  }
+
+  function fakeJupInfo(info: JupiterTokenInfo | null, err?: Error): JupiterClient {
+    return {
+      getPrice: async () => {
+        if (err !== undefined) throw err;
+        return info?.price ?? null;
+      },
+      getTokenInfo: async () => {
+        if (err !== undefined) throw err;
+        return info;
+      },
+    } as unknown as JupiterClient;
+  }
+
+  function update(text: string, updateId = 1): Parameters<typeof handleUpdate>[0] {
+    return { update_id: updateId, message: { message_id: 1, chat: { id: 7, type: 'private' }, text } };
+  }
+
+  // Jmail, live numbers 2026-12-11: Dexscreener has no pair, Jupiter has a
+  // price, RugCheck has a report.
+  const jmail = '7tTKc4aSsiYzQVcusCrANqNwHd6nKXqQTc4pDp84pump';
+  const jmailInfo: JupiterTokenInfo = {
+    price: 0.00000193,
+    liquidity: 1721,
+    createdAtMs: Date.parse('2025-11-21T15:31:51Z'),
+    launchpad: 'pump.fun',
+  };
+  const jmailRug: RugCheckFacts = {
+    mint: jmail,
+    riskScore: 1,
+    risks: [],
+    mintAuthorityLive: false,
+    freezeAuthorityLive: false,
+    topHolderPct: 4.2,
+    holders: 17341,
+    markets: [],
+  };
+
+  it('sends a fallback read when Dexscreener is empty but Jupiter and RugCheck know the token', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(update(jmail), client, fakeDexEmpty(), path, fakeRug(jmailRug), fakeJupInfo(jmailInfo));
+      assert.equal(sent.length, 2);
+      assert.equal(sent[0]!.text, CHECKING_TEXT);
+      assert.ok(sent[1]!.text.includes('Dexscreener has no trading pair'), sent[1]!.text);
+      assert.ok(sent[1]!.text.includes('Price (Jupiter): $0.00000193'), sent[1]!.text);
+      assert.ok(sent[1]!.text.includes('Liquidity (Jupiter): $1,721'), sent[1]!.text);
+      assert.ok(sent[1]!.text.includes('risk 1/100 — no red flags'), sent[1]!.text);
+      assert.ok(!sent[1]!.text.includes('My score:'), 'a fallback reply must never carry a score');
+      assert.equal(readStats(path).checks, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('sends not-found when neither Jupiter nor RugCheck knows the token', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(update(jmail), client, fakeDexEmpty(), path, fakeRug(null), fakeJupInfo(null));
+      assert.equal(sent.length, 2);
+      assert.ok(sent[1]!.text.includes("couldn't find a Solana trading pair"), sent[1]!.text);
+      assert.equal(readStats(path).checks, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('sends a fallback with a no-report line when RugCheck has never seen the token', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(update(jmail), client, fakeDexEmpty(), path, fakeRug(null), fakeJupInfo(jmailInfo));
+      assert.equal(sent.length, 2);
+      assert.ok(sent[1]!.text.includes('Price (Jupiter): $0.00000193'), sent[1]!.text);
+      assert.ok(sent[1]!.text.includes('RugCheck has no report for this token yet'), sent[1]!.text);
+      assert.equal(readStats(path).checks, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('sends a fallback when Jupiter errors but RugCheck knows the token', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(
+        update(jmail),
+        client,
+        fakeDexEmpty(),
+        path,
+        fakeRug(jmailRug),
+        fakeJupInfo(null, new Error('Jupiter answered 429')),
+      );
+      assert.equal(sent.length, 2);
+      assert.ok(sent[1]!.text.includes("Jupiter didn't answer this time"), sent[1]!.text);
+      assert.ok(sent[1]!.text.includes('risk 1/100'), sent[1]!.text);
+      assert.equal(readStats(path).checks, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('sends a fallback when Jupiter knows the token but lists no price', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(
+        update(jmail),
+        client,
+        fakeDexEmpty(),
+        path,
+        fakeRug(jmailRug),
+        fakeJupInfo({ price: null, liquidity: 1721, createdAtMs: null, launchpad: null }),
+      );
+      assert.equal(sent.length, 2);
+      assert.ok(sent[1]!.text.includes('Jupiter lists no price for this token'), sent[1]!.text);
+      assert.ok(sent[1]!.text.includes('Liquidity (Jupiter): $1,721'), sent[1]!.text);
       assert.equal(readStats(path).checks, 1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
