@@ -39,6 +39,8 @@ import {
   launchesMessage,
   nonSolanaMessage,
   notFoundMessage,
+  SUPPORT_LINE,
+  SUPPORT_TEXT,
   watchAddedMessage,
   watchAlertMessage,
   watchAlreadyMessage,
@@ -92,6 +94,10 @@ export async function handleUpdate(
   }
   if (command === '/watchlist') {
     await tg.sendMessage(chatId, watchlistMessage(watchlists.list(chatId)));
+    return;
+  }
+  if (command === '/support') {
+    await tg.sendMessage(chatId, SUPPORT_TEXT);
     return;
   }
   if (command === '/check') {
@@ -604,7 +610,7 @@ async function checkAndReply(
     case 'error':
       await tg.sendMessage(
         chatId,
-        `I couldn't check that token just now — Dexscreener didn't answer me. Give it a minute and try again. (${outcome.message})`,
+        `I couldn't check that token just now — Dexscreener didn't answer me. Give it a minute and try again. (${outcome.message})\n\n${SUPPORT_LINE}`,
       );
       return;
     case 'not-found':
