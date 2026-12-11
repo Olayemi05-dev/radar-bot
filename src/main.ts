@@ -80,6 +80,10 @@ async function main(): Promise<void> {
     }
   }
   console.log('radar-bot: stopped.');
+  // Exit outright: a stopped bot must never linger as a process that
+  // looks alive while answering nobody — the watchdog only checks the
+  // process exists, so a zombie would fool it into never restarting us.
+  process.exit(0);
 }
 
 main().catch((err: unknown) => {
