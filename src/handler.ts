@@ -9,24 +9,30 @@
 // only for real checks — /start, /help, bad addresses and non-Solana links
 // get their single reply without it.
 
-import { DexscreenerClient, isEvmAddress, isMintAddress, parseDexscreenerUrl, pickPair } from './dexscreener.ts';
-import { JupiterClient } from './jupiter.ts';
+import { DexscreenerClient, isEvmAddress, isMintAddress, parseDexscreenerUrl, pickPair, type PairFacts } from './dexscreener.ts';
+import { JupiterClient, type JupiterTokenInfo } from './jupiter.ts';
+import { LaunchesClient } from './launches.ts';
 import { RugCheckClient, lpLockedFor } from './rugcheck.ts';
-import { scoreToken } from './score.ts';
+import { scoreToken, type TokenScore } from './score.ts';
 import { recordCheck } from './stats.ts';
 import { TelegramClient, type TelegramUpdate } from './telegram.ts';
 import {
   BAD_ADDRESS_TEXT,
   CHECKING_TEXT,
   HELP_TEXT,
+  LAUNCHES_EMPTY_TEXT,
+  LAUNCHES_ERROR_TEXT,
+  NEW_CHECKING_TEXT,
   START_TEXT,
   UNKNOWN_COMMAND_TEXT,
   checkMessage,
   evmAddressMessage,
   fallbackMessage,
+  launchesMessage,
   nonSolanaMessage,
   notFoundMessage,
   type FallbackExtras,
+  type LaunchEntry,
   type SafetyExtras,
 } from './verdict.ts';
 
@@ -37,6 +43,7 @@ export async function handleUpdate(
   statsPath?: string,
   rug: RugCheckClient = new RugCheckClient(),
   jup: JupiterClient = new JupiterClient(),
+  launches: LaunchesClient = new LaunchesClient(),
 ): Promise<void> {
   const message = update.message;
   if (message === undefined || message.text === undefined) return;
@@ -53,6 +60,10 @@ export async function handleUpdate(
   }
   if (command === '/help') {
     await tg.sendMessage(chatId, HELP_TEXT);
+    return;
+  }
+  if (command === '/new') {
+    await newLaunches(chatId, tg, dex, rug, jup, launches);
     return;
   }
   if (command === '/check') {
@@ -166,37 +177,39 @@ async function resolveAndCheck(
   );
 }
 
-async function checkAndReply(
-  chatId: number,
+/**
+ * What one token check found, before any message is sent. The caller
+ * decides what to say and whether it counts — /check sends the full
+ * reply and counts it, /new takes the compact line and never counts it.
+ */
+export type CheckOutcome =
+  | { kind: 'scored'; facts: PairFacts; result: TokenScore; extras: SafetyExtras }
+  | { kind: 'fallback'; address: string; extras: FallbackExtras }
+  | { kind: 'not-found'; address: string }
+  | { kind: 'error'; message: string };
+
+/**
+ * Run the whole check pipeline for one address — Dexscreener pairs,
+ * then RugCheck + Jupiter in parallel, with the Jupiter fallback when
+ * Dexscreener has no pair — and return what it found instead of
+ * sending anything. When `jupiterInfo` is given (the /new feed fetches
+ * Jupiter once for all five tokens), it is used instead of calling
+ * Jupiter again for this token; `undefined` means call Jupiter as usual.
+ */
+export async function checkToken(
   address: string,
-  tg: TelegramClient,
   dex: DexscreenerClient,
-  statsPath?: string,
-  rug: RugCheckClient = new RugCheckClient(),
-  jup: JupiterClient = new JupiterClient(),
-): Promise<void> {
-  const started = Date.now();
-  // Answer at once, before the Dexscreener call, so the user is never left
-  // wondering whether the bot heard them. A failed note must not block the
-  // check itself, so it is logged and swallowed here.
-  try {
-    await tg.sendMessage(chatId, CHECKING_TEXT);
-  } catch (err) {
-    console.error(
-      `radar-bot: could not send the checking note: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
+  rug: RugCheckClient,
+  jup: JupiterClient,
+  jupiterInfo?: JupiterTokenInfo | null,
+): Promise<CheckOutcome> {
   // Dexscreener first: it resolves a pair address to its mint, and lists
   // every Solana pair so the price can be sanity-checked below.
   let pairs;
   try {
     pairs = await dex.solanaPairs(address);
   } catch (err) {
-    await tg.sendMessage(
-      chatId,
-      `I couldn't check that token just now — Dexscreener didn't answer me. Give it a minute and try again. (${err instanceof Error ? err.message : String(err)})`,
-    );
-    return;
+    return { kind: 'error', message: err instanceof Error ? err.message : String(err) };
   }
   if (pairs === null || pairs.length === 0) {
     // Dexscreener knows no pair — but Jupiter or RugCheck may still know
@@ -204,18 +217,15 @@ async function checkAndReply(
     // Dexscreener returned nothing). Ask them before giving up: either
     // one knowing the token earns the user a basic read instead of a
     // dead end. Both knowing nothing is the only true not-found.
-    const [rugSettled, jupSettled] = await Promise.allSettled([
-      rug.getReport(address),
-      jup.getTokenInfo(address),
-    ]);
+    const jupPromise =
+      jupiterInfo !== undefined ? Promise.resolve(jupiterInfo) : jup.getTokenInfo(address);
+    const [rugSettled, jupSettled] = await Promise.allSettled([rug.getReport(address), jupPromise]);
     const rugReport = rugSettled.status === 'fulfilled' ? rugSettled.value : null;
     const rugError = rugSettled.status === 'rejected';
     const jupInfo = jupSettled.status === 'fulfilled' ? jupSettled.value : null;
     const jupError = jupSettled.status === 'rejected';
     if (rugReport === null && jupInfo === null) {
-      await tg.sendMessage(chatId, notFoundMessage(address));
-      noteCheck(Date.now() - started, statsPath);
-      return;
+      return { kind: 'not-found', address };
     }
     const extras: FallbackExtras = {
       jupiterPrice: jupInfo?.price ?? null,
@@ -232,15 +242,15 @@ async function checkAndReply(
       topHolderPct: rugReport?.topHolderPct ?? null,
       holders: rugReport?.holders ?? null,
     };
-    await tg.sendMessage(chatId, fallbackMessage(address, extras));
-    noteCheck(Date.now() - started, statsPath);
-    return;
+    return { kind: 'fallback', address, extras };
   }
   const mint = pairs[0]!.tokenMint;
   // RugCheck and Jupiter run in parallel and are fail-soft: either one
   // going down must never silence the bot — the reply still goes out with
   // the Dexscreener numbers and one honest line about what is missing.
-  const [rugSettled, jupSettled] = await Promise.allSettled([rug.getReport(mint), jup.getPrice(mint)]);
+  const jupPricePromise =
+    jupiterInfo !== undefined ? Promise.resolve(jupiterInfo?.price ?? null) : jup.getPrice(mint);
+  const [rugSettled, jupSettled] = await Promise.allSettled([rug.getReport(mint), jupPricePromise]);
   const rugReport = rugSettled.status === 'fulfilled' ? rugSettled.value : null;
   const rugError = rugSettled.status === 'rejected';
   const jupiterPrice = jupSettled.status === 'fulfilled' ? jupSettled.value : null;
@@ -275,8 +285,133 @@ async function checkAndReply(
     priceFallback,
   };
   const result = scoreToken(facts);
-  await tg.sendMessage(chatId, checkMessage(facts, result, extras));
-  noteCheck(Date.now() - started, statsPath);
+  return { kind: 'scored', facts, result, extras };
+}
+
+async function checkAndReply(
+  chatId: number,
+  address: string,
+  tg: TelegramClient,
+  dex: DexscreenerClient,
+  statsPath?: string,
+  rug: RugCheckClient = new RugCheckClient(),
+  jup: JupiterClient = new JupiterClient(),
+): Promise<void> {
+  const started = Date.now();
+  // Answer at once, before the Dexscreener call, so the user is never left
+  // wondering whether the bot heard them. A failed note must not block the
+  // check itself, so it is logged and swallowed here.
+  try {
+    await tg.sendMessage(chatId, CHECKING_TEXT);
+  } catch (err) {
+    console.error(
+      `radar-bot: could not send the checking note: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  const outcome = await checkToken(address, dex, rug, jup);
+  switch (outcome.kind) {
+    case 'error':
+      await tg.sendMessage(
+        chatId,
+        `I couldn't check that token just now — Dexscreener didn't answer me. Give it a minute and try again. (${outcome.message})`,
+      );
+      return;
+    case 'not-found':
+      await tg.sendMessage(chatId, notFoundMessage(address));
+      noteCheck(Date.now() - started, statsPath);
+      return;
+    case 'fallback':
+      await tg.sendMessage(chatId, fallbackMessage(address, outcome.extras));
+      noteCheck(Date.now() - started, statsPath);
+      return;
+    case 'scored':
+      await tg.sendMessage(chatId, checkMessage(outcome.facts, outcome.result, outcome.extras));
+      noteCheck(Date.now() - started, statsPath);
+      return;
+  }
+}
+
+/** How many launches one /new shows. */
+const FEED_SIZE = 5;
+
+/**
+ * The /new feed: the newest Solana launches, each with a compact read.
+ * The five tokens are checked in parallel through the same pipeline as
+ * /check, and one bad token is skipped — it never kills the whole feed.
+ * A feed reply never counts on the private check counter.
+ */
+async function newLaunches(
+  chatId: number,
+  tg: TelegramClient,
+  dex: DexscreenerClient,
+  rug: RugCheckClient,
+  jup: JupiterClient,
+  launches: LaunchesClient,
+): Promise<void> {
+  try {
+    await tg.sendMessage(chatId, NEW_CHECKING_TEXT);
+  } catch (err) {
+    console.error(
+      `radar-bot: could not send the launches note: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  let mints: string[];
+  try {
+    mints = await launches.getLatestSolana(FEED_SIZE);
+  } catch (err) {
+    console.error(
+      `radar-bot: newest launches failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    await tg.sendMessage(chatId, LAUNCHES_ERROR_TEXT);
+    return;
+  }
+  if (mints.length === 0) {
+    await tg.sendMessage(chatId, LAUNCHES_EMPTY_TEXT);
+    return;
+  }
+  // One Jupiter call for all five, so the keyless 0.5 req/s limit is
+  // never tripped by five tokens at once. A failed batch just means each
+  // token checks Jupiter the slow way, one call at a time.
+  let jupInfos: Map<string, JupiterTokenInfo | null> | null = null;
+  try {
+    jupInfos = await jup.getTokenInfos(mints);
+  } catch (err) {
+    console.error(
+      `radar-bot: Jupiter batch for the feed failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    jupInfos = null;
+  }
+  const settled = await Promise.allSettled(
+    mints.map((mint) => checkToken(mint, dex, rug, jup, jupInfos?.get(mint) ?? undefined)),
+  );
+  const entries: LaunchEntry[] = [];
+  for (let i = 0; i < mints.length; i++) {
+    const result = settled[i]!;
+    if (result.status === 'rejected') continue;
+    const outcome = result.value;
+    if (outcome.kind === 'scored') {
+      entries.push({
+        kind: 'scored',
+        name: outcome.facts.tokenName,
+        symbol: outcome.facts.tokenSymbol,
+        mint: outcome.facts.tokenMint,
+        priceUsd: outcome.facts.priceUsd,
+        liquidityUsd: outcome.facts.liquidityUsd,
+        score: outcome.result.score,
+        verdict: outcome.result.verdict,
+      });
+    } else if (outcome.kind === 'fallback') {
+      entries.push({
+        kind: 'fallback',
+        mint: mints[i]!,
+        priceUsd: outcome.extras.jupiterPrice,
+        liquidityUsd: outcome.extras.jupiterLiquidity,
+      });
+    }
+    // 'not-found' and 'error' are skipped: one token nobody can read
+    // must never kill the feed for the rest.
+  }
+  await tg.sendMessage(chatId, launchesMessage(entries));
 }
 
 /**
