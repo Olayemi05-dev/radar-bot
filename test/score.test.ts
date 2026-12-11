@@ -8,17 +8,21 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DexscreenerClient, DexscreenerError, isMintAddress, pairFacts, parseDexscreenerUrl, pickPair, type DexPair, type PairFacts } from '../src/dexscreener.ts';
-import { handleUpdate, checkToken, extractInput, noteCheck } from '../src/handler.ts';
+import { handleUpdate, checkToken, extractInput, noteCheck, pollWatchlistsOnce } from '../src/handler.ts';
 import { JupiterClient, parseJupiterPrice, parseJupiterTokenInfo, type JupiterTokenInfo } from '../src/jupiter.ts';
 import { LaunchesClient, LaunchesError, parseLatestProfiles } from '../src/launches.ts';
 import { RugCheckClient, lpLockedFor, parseRugCheckReport, type RugCheckFacts } from '../src/rugcheck.ts';
 import { scoreToken, verdictFor } from '../src/score.ts';
 import { readStats, recordCheck } from '../src/stats.ts';
 import { TelegramClient, TelegramError } from '../src/telegram.ts';
+import { WatchlistStore, alertReasons, MAX_WATCHED_PER_CHAT } from '../src/watchlists.ts';
 import {
   CHECKING_TEXT,
   LAUNCHES_ERROR_TEXT,
   NEW_CHECKING_TEXT,
+  WATCHLIST_EMPTY_TEXT,
+  WATCH_NOT_ON_LIST_TEXT,
+  WATCH_USAGE_TEXT,
   checkMessage,
   fallbackMessage,
   launchesMessage,
@@ -27,6 +31,12 @@ import {
   safetyLines,
   socialsLines,
   tradesLine,
+  watchAddedMessage,
+  watchAlertMessage,
+  watchAlreadyMessage,
+  watchFullMessage,
+  watchRemovedMessage,
+  watchlistMessage,
   type FallbackExtras,
   type LaunchEntry,
   type SafetyExtras,
@@ -2226,6 +2236,663 @@ describe('handler /new', () => {
       await handleUpdate(update('/help'), client, fakeDexByMint({}), path, fakeRug(null), fakeJupBatch({}));
       assert.equal(sent.length, 1);
       assert.ok(sent[0]!.text.includes('/new'), sent[0]!.text);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('WatchlistStore', () => {
+  function tmpStore(): { dir: string; path: string; store: WatchlistStore } {
+    const dir = mkdtempSync(join(tmpdir(), 'radar-bot-watchlist-'));
+    const path = join(dir, 'watchlists.json');
+    return { dir, path, store: new WatchlistStore(path) };
+  }
+
+  function token(over: Partial<{ name: string; symbol: string; priceUsd: number | null; score: number | null }> = {}) {
+    return {
+      name: 'TwoStrangers',
+      symbol: 'TWO',
+      priceUsd: 0.00141,
+      score: 65,
+      addedAt: '2026-12-11T06:00:00.000Z',
+      ...over,
+    };
+  }
+
+  const mintA = '7jHGjfwer6d7eMjvPuHJdxpRxsQk7TDZ7BxVyHEFpump';
+  const mintB = '7tTKc4aSsiYzQVcusCrANqNwHd6nKXqQTc4pDp84pump';
+
+  it('adds, lists, counts and removes one token', () => {
+    const { dir, store } = tmpStore();
+    try {
+      assert.equal(store.count(7), 0);
+      assert.deepEqual(store.list(7), []);
+      assert.equal(store.add(7, mintA, token()), 'added');
+      assert.equal(store.count(7), 1);
+      assert.equal(store.has(7, mintA), true);
+      const [entry] = store.list(7);
+      assert.equal(entry!.mint, mintA);
+      assert.equal(entry!.name, 'TwoStrangers');
+      assert.equal(entry!.score, 65);
+      const removed = store.remove(7, mintA);
+      assert.equal(removed?.name, 'TwoStrangers');
+      assert.equal(store.count(7), 0);
+      assert.equal(store.remove(7, mintA), null);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a duplicate add changes nothing', () => {
+    const { dir, store } = tmpStore();
+    try {
+      assert.equal(store.add(7, mintA, token()), 'added');
+      assert.equal(store.add(7, mintA, token({ score: 10 })), 'duplicate');
+      assert.equal(store.list(7)[0]!.score, 65, 'the first baseline must survive a duplicate add');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('stops at ten tokens per chat', () => {
+    const { dir, store } = tmpStore();
+    try {
+      for (let i = 0; i < MAX_WATCHED_PER_CHAT; i++) {
+        assert.equal(store.add(7, `Mint${i}11111111111111111111111111111111`, token()), 'added');
+      }
+      assert.equal(store.count(7), MAX_WATCHED_PER_CHAT);
+      assert.equal(store.add(7, mintA, token()), 'full');
+      assert.equal(store.count(7), MAX_WATCHED_PER_CHAT);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps chats apart', () => {
+    const { dir, store } = tmpStore();
+    try {
+      store.add(7, mintA, token());
+      store.add(8, mintB, token({ name: 'Jmail', symbol: 'Jmail' }));
+      assert.equal(store.count(7), 1);
+      assert.equal(store.count(8), 1);
+      assert.equal(store.has(7, mintB), false);
+      assert.equal(store.list(8)[0]!.name, 'Jmail');
+      assert.equal(store.remove(8, mintB)?.name, 'Jmail');
+      assert.equal(store.count(7), 1, 'removing from one chat must not touch the other');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('updateSeen changes only the fields given', () => {
+    const { dir, store } = tmpStore();
+    try {
+      store.add(7, mintA, token());
+      assert.equal(store.updateSeen(7, mintA, { priceUsd: 0.0018 }), true);
+      const [entry] = store.list(7);
+      assert.equal(entry!.priceUsd, 0.0018);
+      assert.equal(entry!.score, 65);
+      assert.equal(entry!.addedAt, '2026-12-11T06:00:00.000Z');
+      assert.equal(store.updateSeen(7, mintB, { priceUsd: 1 }), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('survives a restart: a new store reads the same file', () => {
+    const { dir, path, store } = tmpStore();
+    try {
+      store.add(7, mintA, token());
+      const reloaded = new WatchlistStore(path);
+      assert.equal(reloaded.count(7), 1);
+      assert.equal(reloaded.list(7)[0]!.mint, mintA);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a missing or corrupt file loads as empty, never throws', () => {
+    const { dir, path } = tmpStore();
+    try {
+      assert.deepEqual(new WatchlistStore(path).list(7), []);
+      writeFileSync(path, '{not json', 'utf-8');
+      assert.deepEqual(new WatchlistStore(path).list(7), []);
+      writeFileSync(path, '{"7": {"mint": "not a token"}}', 'utf-8');
+      assert.deepEqual(new WatchlistStore(path).list(7), []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('alertReasons', () => {
+  it('a price move of exactly 20% alerts, 19.9% does not', () => {
+    assert.equal(alertReasons({ priceUsd: 0.001, score: 65 }, { priceUsd: 0.0012, score: 65 }).length, 1);
+    assert.equal(alertReasons({ priceUsd: 0.001, score: 65 }, { priceUsd: 0.0012, score: 65 })[0]!.kind, 'price');
+    assert.deepEqual(alertReasons({ priceUsd: 0.001, score: 65 }, { priceUsd: 0.001199, score: 65 }), []);
+  });
+
+  it('a price move of exactly -20% alerts, -19% does not', () => {
+    const reasons = alertReasons({ priceUsd: 0.001, score: 65 }, { priceUsd: 0.0008, score: 65 });
+    assert.equal(reasons.length, 1);
+    assert.equal(reasons[0]!.kind, 'price');
+    assert.ok((reasons[0] as { pct: number }).pct < 0, 'the reason must carry the downward move');
+    assert.deepEqual(alertReasons({ priceUsd: 0.001, score: 65 }, { priceUsd: 0.00081, score: 65 }), []);
+  });
+
+  it('a score move of exactly 10 points alerts, 9 does not', () => {
+    assert.equal(alertReasons({ priceUsd: 1, score: 60 }, { priceUsd: 1, score: 70 }).length, 2, '10 points up also newly reaches 70');
+    assert.equal(alertReasons({ priceUsd: 1, score: 60 }, { priceUsd: 1, score: 69 }).length, 0);
+    assert.equal(alertReasons({ priceUsd: 1, score: 80 }, { priceUsd: 1, score: 70 })[0]!.kind, 'score');
+    assert.deepEqual(alertReasons({ priceUsd: 1, score: 80 }, { priceUsd: 1, score: 71 }), []);
+  });
+
+  it('newly reaching 70 alerts even on a 1-point move', () => {
+    const reasons = alertReasons({ priceUsd: 1, score: 69 }, { priceUsd: 1, score: 70 });
+    assert.equal(reasons.length, 1);
+    assert.equal(reasons[0]!.kind, 'solid');
+    assert.deepEqual(alertReasons({ priceUsd: 1, score: 71 }, { priceUsd: 1, score: 72 }), []);
+  });
+
+  it('a big score jump carries both the move and the newly-solid reason', () => {
+    const kinds = alertReasons({ priceUsd: 1, score: 60 }, { priceUsd: 1, score: 74 }).map((r) => r.kind);
+    assert.deepEqual(kinds, ['score', 'solid']);
+  });
+
+  it('nothing alerts when nothing moved', () => {
+    assert.deepEqual(alertReasons({ priceUsd: 0.001, score: 65 }, { priceUsd: 0.001, score: 65 }), []);
+  });
+
+  it('a missing price or score simply skips that test, never alerts on it', () => {
+    assert.deepEqual(alertReasons({ priceUsd: null, score: null }, { priceUsd: 0.001, score: 65 }), []);
+    assert.deepEqual(alertReasons({ priceUsd: 0.001, score: null }, { priceUsd: 0.0013, score: null }).map((r) => r.kind), ['price']);
+    assert.deepEqual(alertReasons({ priceUsd: 0.001, score: 65 }, { priceUsd: null, score: 65 }), []);
+  });
+});
+
+describe('watchAlertMessage and watchlistMessage', () => {
+  it('an alert says which way, how far, and which token', () => {
+    const text = watchAlertMessage('TwoStrangers', 'TWO', 'MintAddress111111111111111111111111111', [
+      { kind: 'price', pct: 24.3, from: 0.00142, to: 0.00176 },
+      { kind: 'score', from: 62, to: 74 },
+      { kind: 'solid', score: 74 },
+    ]);
+    assert.ok(text.includes('🔔 TwoStrangers (TWO) moved'), text);
+    assert.ok(text.includes('up 24%'), text);
+    assert.ok(text.includes('Score: 74/100'), text);
+    assert.ok(text.includes('solid territory'), text);
+    assert.ok(text.includes('MintAddress111111111111111111111111111'), text);
+  });
+
+  it('a downward price alert says down', () => {
+    const text = watchAlertMessage('TwoStrangers', 'TWO', 'MintAddress111111111111111111111111111', [
+      { kind: 'price', pct: -21, from: 0.001, to: 0.00079 },
+    ]);
+    assert.ok(text.includes('down 21%'), text);
+  });
+
+  it('the list shows price and score per token, and the empty list says so plainly', () => {
+    assert.equal(watchlistMessage([]), WATCHLIST_EMPTY_TEXT);
+    const text = watchlistMessage([
+      { mint: 'MintA11111111111111111111111111111111', name: 'TwoStrangers', symbol: 'TWO', priceUsd: 0.00141, score: 65, addedAt: '2026-12-11T06:00:00.000Z' },
+      { mint: 'MintB11111111111111111111111111111111', name: 'MintB11111111111111111111111111111111', symbol: '', priceUsd: 0.00000193, score: null, addedAt: '2026-12-11T06:00:00.000Z' },
+    ]);
+    assert.ok(text.includes('1. TwoStrangers (TWO) — 65/100'), text);
+    assert.ok(text.includes('2. MintB11111111111111111111111111111111 — no pool yet'), text);
+  });
+});
+
+describe('pollWatchlistsOnce', () => {
+  function tmpStore(): { dir: string; store: WatchlistStore } {
+    const dir = mkdtempSync(join(tmpdir(), 'radar-bot-poll-'));
+    return { dir, store: new WatchlistStore(join(dir, 'watchlists.json')) };
+  }
+
+  function fakeTelegram(throwOnSend = false): { sent: { chatId: number; text: string }[]; client: TelegramClient } {
+    const sent: { chatId: number; text: string }[] = [];
+    const client = {
+      sendMessage: async (chatId: number, text: string) => {
+        if (throwOnSend) throw new Error('Telegram did not answer sendMessage');
+        sent.push({ chatId, text });
+      },
+    } as unknown as TelegramClient;
+    return { sent, client };
+  }
+
+  function fakeDexByMint(byMint: Record<string, PairFacts[] | null>, err?: Error): DexscreenerClient {
+    return {
+      solanaPairs: async (address: string) => {
+        if (err !== undefined) throw err;
+        return byMint[address] ?? null;
+      },
+    } as unknown as DexscreenerClient;
+  }
+
+  function fakeRug(report: RugCheckFacts | null): RugCheckClient {
+    return { getReport: async () => report } as unknown as RugCheckClient;
+  }
+
+  function fakeJup(infos: Record<string, JupiterTokenInfo | null> = {}): JupiterClient {
+    return {
+      getPrice: async (mint: string) => infos[mint]?.price ?? null,
+      getTokenInfo: async (mint: string) => infos[mint] ?? null,
+      getTokenInfos: async (mints: string[]) => new Map(mints.map((m) => [m, infos[m] ?? null] as const)),
+    } as unknown as JupiterClient;
+  }
+
+  const twoMint = '7jHGjfwer6d7eMjvPuHJdxpRxsQk7TDZ7BxVyHEFpump';
+  const jmailMint = '7tTKc4aSsiYzQVcusCrANqNwHd6nKXqQTc4pDp84pump';
+
+  function watched(over: Partial<{ name: string; symbol: string; priceUsd: number | null; score: number | null }> = {}) {
+    return {
+      name: 'TwoStrangers',
+      symbol: 'TWO',
+      priceUsd: 1.0,
+      score: 65,
+      addedAt: '2026-12-11T06:00:00.000Z',
+      ...over,
+    };
+  }
+
+  it('a 30% price jump alerts once, then never again on the same price', async () => {
+    const { dir, store } = tmpStore();
+    try {
+      store.add(7, twoMint, watched());
+      let current = facts({ tokenName: 'TwoStrangers', tokenSymbol: 'TWO', tokenMint: twoMint, priceUsd: 1.3 });
+      const { sent, client } = fakeTelegram();
+      const round1 = await pollWatchlistsOnce(store, client, fakeDexByMint({ [twoMint]: [current] }), fakeRug(null), fakeJup());
+      assert.deepEqual(round1, { checked: 1, alerted: 1 });
+      assert.equal(sent.length, 1);
+      assert.ok(sent[0]!.text.includes('🔔 TwoStrangers (TWO) moved'), sent[0]!.text);
+      assert.ok(sent[0]!.text.includes('up 30%'), sent[0]!.text);
+      assert.equal(store.list(7)[0]!.priceUsd, 1.3, 'the baseline must move to the new price after the alert');
+      // Same price again: nothing to alert on any more.
+      const round2 = await pollWatchlistsOnce(store, client, fakeDexByMint({ [twoMint]: [current] }), fakeRug(null), fakeJup());
+      assert.deepEqual(round2, { checked: 1, alerted: 0 });
+      assert.equal(sent.length, 1, 'the same move must never alert twice');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a score drop of 10+ points alerts on the score alone', async () => {
+    const { dir, store } = tmpStore();
+    try {
+      const base = scoreToken(facts({ tokenName: 'TwoStrangers', tokenSymbol: 'TWO', tokenMint: twoMint }));
+      store.add(7, twoMint, watched({ score: base.score }));
+      const thin = facts({
+        tokenName: 'TwoStrangers',
+        tokenSymbol: 'TWO',
+        tokenMint: twoMint,
+        priceUsd: 1.0,
+        liquidityUsd: 1_000,
+        fdv: 5_000_000,
+      });
+      assert.ok(scoreToken(thin).score <= base.score - 10, 'the fixture must actually drop the score 10+ points');
+      const { sent, client } = fakeTelegram();
+      const round = await pollWatchlistsOnce(store, client, fakeDexByMint({ [twoMint]: [thin] }), fakeRug(null), fakeJup());
+      assert.equal(round.alerted, 1);
+      assert.ok(sent[0]!.text.includes('Score:'), sent[0]!.text);
+      assert.ok(!sent[0]!.text.includes('Price:'), 'the price did not move, so no price line may appear');
+      assert.equal(store.list(7)[0]!.score, scoreToken(thin).score);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('newly reaching 70 alerts with the solid line', async () => {
+    const { dir, store } = tmpStore();
+    try {
+      const strong = facts({
+        tokenName: 'TwoStrangers',
+        tokenSymbol: 'TWO',
+        tokenMint: twoMint,
+        priceUsd: 1.0,
+        liquidityUsd: 10_000_000,
+        volume24h: 1_000_000,
+        priceChange24h: 0,
+        buys24h: 500,
+        sells24h: 500,
+        fdv: 10_000_000,
+      });
+      assert.ok(scoreToken(strong).score >= 70, 'the fixture must actually score solid');
+      store.add(7, twoMint, watched({ score: 69 }));
+      const { sent, client } = fakeTelegram();
+      const round = await pollWatchlistsOnce(store, client, fakeDexByMint({ [twoMint]: [strong] }), fakeRug(null), fakeJup());
+      assert.equal(round.alerted, 1);
+      assert.ok(sent[0]!.text.includes('solid territory'), sent[0]!.text);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a token nobody can read is skipped and kept for next round', async () => {
+    const { dir, store } = tmpStore();
+    try {
+      store.add(7, twoMint, watched());
+      const { sent, client } = fakeTelegram();
+      const notFound = await pollWatchlistsOnce(store, client, fakeDexByMint({}), fakeRug(null), fakeJup());
+      assert.deepEqual(notFound, { checked: 1, alerted: 0 });
+      const errored = await pollWatchlistsOnce(
+        store,
+        client,
+        fakeDexByMint({}, new Error('Dexscreener answered 500')),
+        fakeRug(null),
+        fakeJup(),
+      );
+      assert.deepEqual(errored, { checked: 1, alerted: 0 }, 'the check ran and errored, so it counts as checked but never alerts');
+      assert.equal(sent.length, 0);
+      assert.equal(store.count(7), 1, 'an unreadable token stays watched');
+      assert.equal(store.list(7)[0]!.priceUsd, 1.0, 'its baseline must not move');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a no-pool token still alerts on its Jupiter price moving', async () => {
+    const { dir, store } = tmpStore();
+    try {
+      store.add(7, jmailMint, {
+        name: jmailMint,
+        symbol: '',
+        priceUsd: 0.00000193,
+        score: null,
+        addedAt: '2026-12-11T06:00:00.000Z',
+      });
+      const { sent, client } = fakeTelegram();
+      const round = await pollWatchlistsOnce(
+        store,
+        client,
+        fakeDexByMint({}),
+        fakeRug(null),
+        fakeJup({ [jmailMint]: { price: 0.0000025, liquidity: 2000, createdAtMs: null, launchpad: 'pump.fun' } }),
+      );
+      assert.equal(round.alerted, 1);
+      assert.ok(sent[0]!.text.includes('up 30%'), sent[0]!.text);
+      assert.ok(!sent[0]!.text.includes('Score:'), 'a token with no pool has no score to move');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a failed alert send keeps the old baseline so the alert is retried', async () => {
+    const { dir, store } = tmpStore();
+    try {
+      store.add(7, twoMint, watched());
+      const jumped = facts({ tokenName: 'TwoStrangers', tokenSymbol: 'TWO', tokenMint: twoMint, priceUsd: 1.3 });
+      const failing = fakeTelegram(true);
+      const round1 = await pollWatchlistsOnce(store, failing.client, fakeDexByMint({ [twoMint]: [jumped] }), fakeRug(null), fakeJup());
+      assert.deepEqual(round1, { checked: 1, alerted: 0 });
+      assert.equal(store.list(7)[0]!.priceUsd, 1.0, 'the baseline must not move when the alert never went out');
+      const { sent, client } = fakeTelegram();
+      const round2 = await pollWatchlistsOnce(store, client, fakeDexByMint({ [twoMint]: [jumped] }), fakeRug(null), fakeJup());
+      assert.equal(round2.alerted, 1, 'the same move must alert on the retry');
+      assert.equal(sent.length, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('an empty store checks nothing', async () => {
+    const { dir, store } = tmpStore();
+    try {
+      const { client } = fakeTelegram();
+      assert.deepEqual(
+        await pollWatchlistsOnce(store, client, fakeDexByMint({}), fakeRug(null), fakeJup()),
+        { checked: 0, alerted: 0 },
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('handler /watch', () => {
+  function tmpPaths(): { dir: string; statsPath: string; watchPath: string; store: WatchlistStore } {
+    const dir = mkdtempSync(join(tmpdir(), 'radar-bot-watch-'));
+    return { dir, statsPath: join(dir, 'stats.json'), watchPath: join(dir, 'watchlists.json'), store: new WatchlistStore(join(dir, 'watchlists.json')) };
+  }
+
+  function fakeTelegram(): { sent: { chatId: number; text: string }[]; client: TelegramClient } {
+    const sent: { chatId: number; text: string }[] = [];
+    const client = {
+      sendMessage: async (chatId: number, text: string) => {
+        sent.push({ chatId, text });
+      },
+    } as unknown as TelegramClient;
+    return { sent, client };
+  }
+
+  function fakeDexByMint(byMint: Record<string, PairFacts[] | null>, err?: Error): DexscreenerClient {
+    return {
+      solanaPairs: async (address: string) => {
+        if (err !== undefined) throw err;
+        return byMint[address] ?? null;
+      },
+    } as unknown as DexscreenerClient;
+  }
+
+  function fakeRug(report: RugCheckFacts | null, err?: Error): RugCheckClient {
+    return {
+      getReport: async () => {
+        if (err !== undefined) throw err;
+        return report;
+      },
+    } as unknown as RugCheckClient;
+  }
+
+  function fakeJupBatch(infos: Record<string, JupiterTokenInfo | null>, err?: Error): JupiterClient {
+    return {
+      getPrice: async (mint: string) => {
+        if (err !== undefined) throw err;
+        return infos[mint]?.price ?? null;
+      },
+      getTokenInfo: async (mint: string) => {
+        if (err !== undefined) throw err;
+        return infos[mint] ?? null;
+      },
+      getTokenInfos: async (mints: string[]) => {
+        if (err !== undefined) throw err;
+        return new Map(mints.map((m) => [m, infos[m] ?? null] as const));
+      },
+    } as unknown as JupiterClient;
+  }
+
+  function update(text: string, updateId = 1): Parameters<typeof handleUpdate>[0] {
+    return { update_id: updateId, message: { message_id: 1, chat: { id: 7, type: 'private' }, text } };
+  }
+
+  const twoMint = '7jHGjfwer6d7eMjvPuHJdxpRxsQk7TDZ7BxVyHEFpump';
+  const twoPair = 'HdngvFTYVLFETcmv5ND3G3upH4yNR5r6NLyFUJtYD5mo';
+  const twoFacts = () =>
+    facts({
+      pairAddress: twoPair,
+      dexId: 'pumpswap',
+      tokenName: 'TwoStrangers',
+      tokenSymbol: 'TWO',
+      tokenMint: twoMint,
+      priceUsd: 0.001412,
+      liquidityUsd: 158_539,
+    });
+
+  it('/watch confirms, stores the token, and never counts on the counter', async () => {
+    const { dir, statsPath, store } = tmpPaths();
+    try {
+      const { sent, client } = fakeTelegram();
+      const expectedScore = scoreToken(twoFacts()).score;
+      await handleUpdate(update(`/watch ${twoMint}`), client, fakeDexByMint({ [twoMint]: [twoFacts()] }), statsPath, fakeRug(null), fakeJupBatch({}), undefined, store);
+      assert.equal(sent.length, 1);
+      assert.ok(sent[0]!.text.includes('👀 Watching TwoStrangers (TWO)'), sent[0]!.text);
+      assert.ok(sent[0]!.text.includes(`score ${expectedScore}/100`), sent[0]!.text);
+      assert.ok(sent[0]!.text.includes('20%'), sent[0]!.text);
+      assert.equal(store.count(7), 1);
+      assert.equal(store.list(7)[0]!.priceUsd, 0.001412);
+      assert.equal(store.list(7)[0]!.score, expectedScore);
+      assert.equal(readStats(statsPath).checks, 0, 'a watch must never count on the private counter');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('/watch finds a mint pasted with words around it', async () => {
+    const { dir, statsPath, store } = tmpPaths();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(update(`/watch check this CA: ${twoMint}`), client, fakeDexByMint({ [twoMint]: [twoFacts()] }), statsPath, fakeRug(null), fakeJupBatch({}), undefined, store);
+      assert.equal(sent.length, 1);
+      assert.ok(sent[0]!.text.includes('👀 Watching TwoStrangers (TWO)'), sent[0]!.text);
+      assert.equal(store.count(7), 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('/watch with no argument shows the usage line', async () => {
+    const { dir, statsPath, store } = tmpPaths();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(update('/watch'), client, fakeDexByMint({}), statsPath, fakeRug(null), fakeJupBatch({}), undefined, store);
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0]!.text, WATCH_USAGE_TEXT);
+      assert.equal(store.count(7), 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('watching the same token twice says already watching', async () => {
+    const { dir, statsPath, store } = tmpPaths();
+    try {
+      const { sent, client } = fakeTelegram();
+      const dex = fakeDexByMint({ [twoMint]: [twoFacts()] });
+      await handleUpdate(update(`/watch ${twoMint}`), client, dex, statsPath, fakeRug(null), fakeJupBatch({}), undefined, store);
+      await handleUpdate(update(`/watch ${twoMint}`), client, dex, statsPath, fakeRug(null), fakeJupBatch({}), undefined, store);
+      assert.equal(sent.length, 2);
+      assert.ok(sent[1]!.text.includes('already watching'), sent[1]!.text);
+      assert.equal(store.count(7), 1);
+      assert.equal(readStats(statsPath).checks, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('/watch of a token nobody knows says so plainly and stores nothing', async () => {
+    const { dir, statsPath, store } = tmpPaths();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(update('/watch 11111111111111111111111111111111111111111111'), client, fakeDexByMint({}), statsPath, fakeRug(null), fakeJupBatch({}), undefined, store);
+      assert.equal(sent.length, 1);
+      assert.ok(sent[0]!.text.includes("couldn't find that token"), sent[0]!.text);
+      assert.equal(store.count(7), 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('/watch of an EVM address gets the other-chain reply', async () => {
+    const { dir, statsPath, store } = tmpPaths();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(update('/watch 0x1234567890abcdef1234567890abcdef12345678'), client, fakeDexByMint({}), statsPath, fakeRug(null), fakeJupBatch({}), undefined, store);
+      assert.equal(sent.length, 1);
+      assert.ok(sent[0]!.text.includes('another chain'), sent[0]!.text);
+      assert.equal(store.count(7), 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('/watchlist is empty until something is watched, then lists it', async () => {
+    const { dir, statsPath, store } = tmpPaths();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(update('/watchlist'), client, fakeDexByMint({}), statsPath, fakeRug(null), fakeJupBatch({}), undefined, store);
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0]!.text, WATCHLIST_EMPTY_TEXT);
+      await handleUpdate(update(`/watch ${twoMint}`), client, fakeDexByMint({ [twoMint]: [twoFacts()] }), statsPath, fakeRug(null), fakeJupBatch({}), undefined, store);
+      await handleUpdate(update('/watchlist'), client, fakeDexByMint({}), statsPath, fakeRug(null), fakeJupBatch({}), undefined, store);
+      assert.equal(sent.length, 3);
+      assert.ok(sent[2]!.text.includes('👀 Your watchlist'), sent[2]!.text);
+      assert.ok(sent[2]!.text.includes('TwoStrangers (TWO)'), sent[2]!.text);
+      assert.ok(sent[2]!.text.includes(twoMint), sent[2]!.text);
+      assert.equal(readStats(statsPath).checks, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('/unwatch removes by mint, and again says it is not on the list', async () => {
+    const { dir, statsPath, store } = tmpPaths();
+    try {
+      const { sent, client } = fakeTelegram();
+      const dex = fakeDexByMint({ [twoMint]: [twoFacts()] });
+      await handleUpdate(update(`/watch ${twoMint}`), client, dex, statsPath, fakeRug(null), fakeJupBatch({}), undefined, store);
+      await handleUpdate(update(`/unwatch ${twoMint}`), client, dex, statsPath, fakeRug(null), fakeJupBatch({}), undefined, store);
+      assert.equal(sent.length, 2);
+      assert.ok(sent[1]!.text.includes('Stopped watching TwoStrangers (TWO)'), sent[1]!.text);
+      assert.equal(store.count(7), 0);
+      await handleUpdate(update(`/unwatch ${twoMint}`), client, dex, statsPath, fakeRug(null), fakeJupBatch({}), undefined, store);
+      assert.equal(sent.length, 3);
+      assert.equal(sent[2]!.text, WATCH_NOT_ON_LIST_TEXT);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('/unwatch by pair address resolves to the watched token', async () => {
+    const { dir, statsPath, store } = tmpPaths();
+    try {
+      const { sent, client } = fakeTelegram();
+      const dex = fakeDexByMint({ [twoMint]: [twoFacts()], [twoPair]: [twoFacts()] });
+      await handleUpdate(update(`/watch ${twoMint}`), client, dex, statsPath, fakeRug(null), fakeJupBatch({}), undefined, store);
+      assert.equal(store.count(7), 1);
+      await handleUpdate(update(`/unwatch ${twoPair}`), client, dex, statsPath, fakeRug(null), fakeJupBatch({}), undefined, store);
+      assert.equal(sent.length, 2);
+      assert.ok(sent[1]!.text.includes('Stopped watching TwoStrangers (TWO)'), sent[1]!.text);
+      assert.equal(store.count(7), 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('the eleventh token in one chat is refused, and other chats are unaffected', async () => {
+    const { dir, statsPath, store } = tmpPaths();
+    try {
+      for (let i = 0; i < MAX_WATCHED_PER_CHAT; i++) {
+        store.add(7, `Mint${i}11111111111111111111111111111111`, {
+          name: `Token ${i}`,
+          symbol: `T${i}`,
+          priceUsd: 1,
+          score: 50,
+          addedAt: '2026-12-11T06:00:00.000Z',
+        });
+      }
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(update(`/watch ${twoMint}`), client, fakeDexByMint({ [twoMint]: [twoFacts()] }), statsPath, fakeRug(null), fakeJupBatch({}), undefined, store);
+      assert.equal(sent.length, 1);
+      assert.ok(sent[0]!.text.includes('watchlist is full'), sent[0]!.text);
+      assert.ok(sent[0]!.text.includes(`${MAX_WATCHED_PER_CHAT} tokens`), sent[0]!.text);
+      assert.equal(store.count(7), MAX_WATCHED_PER_CHAT);
+      // Another chat still has room.
+      const other = { update_id: 2, message: { message_id: 2, chat: { id: 8, type: 'private' }, text: `/watch ${twoMint}` } };
+      await handleUpdate(other, client, fakeDexByMint({ [twoMint]: [twoFacts()] }), statsPath, fakeRug(null), fakeJupBatch({}), undefined, store);
+      assert.equal(sent.length, 2);
+      assert.ok(sent[1]!.text.includes('👀 Watching TwoStrangers (TWO)'), sent[1]!.text);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('/help mentions /watch, /unwatch and /watchlist', async () => {
+    const { dir, statsPath, store } = tmpPaths();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(update('/help'), client, fakeDexByMint({}), statsPath, fakeRug(null), fakeJupBatch({}), undefined, store);
+      assert.equal(sent.length, 1);
+      assert.ok(sent[0]!.text.includes('/watch'), sent[0]!.text);
+      assert.ok(sent[0]!.text.includes('/unwatch'), sent[0]!.text);
+      assert.ok(sent[0]!.text.includes('/watchlist'), sent[0]!.text);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
