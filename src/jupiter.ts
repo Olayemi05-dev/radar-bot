@@ -35,6 +35,50 @@ function numOrNull(value: unknown): number | null {
 }
 
 /**
+ * What Jupiter knows about one token, from the price/v3 reply. Every
+ * field is nullable — a token Jupiter lists may still miss a price, and
+ * the bot never invents a number the reply did not carry.
+ */
+export interface JupiterTokenInfo {
+  /** Live USD price, or null when Jupiter lists no price for the mint. */
+  price: number | null;
+  /** Liquidity in USD, or null when Jupiter does not report it. */
+  liquidity: number | null;
+  /** Milliseconds since epoch from the reply's `createdAt`, or null. */
+  createdAtMs: number | null;
+  /** Launchpad that launched the token (e.g. "pump.fun"), or null. */
+  launchpad: string | null;
+}
+
+/**
+ * Pull everything Jupiter knows about one mint out of a price/v3 reply.
+ * The live shape is a flat map keyed by mint:
+ * { "<mint>": { usdPrice: <number>, liquidity: <number>,
+ *   createdAt: "<ISO date>", launchpad: "pump.fun", ... } }.
+ * A `{ data: { ... } }` wrapper and a `price` field are tolerated too.
+ * Returns null when Jupiter lists no entry for the mint at all — that is
+ * "Jupiter does not know this token", not an error.
+ */
+export function parseJupiterTokenInfo(data: unknown, mint: string): JupiterTokenInfo | null {
+  if (!isRecord(data)) return null;
+  const root = isRecord(data.data) ? data.data : data;
+  const entry = root[mint];
+  if (!isRecord(entry)) return null;
+  const price = numOrNull(entry.usdPrice) ?? numOrNull(entry.price);
+  let createdAtMs: number | null = null;
+  if (typeof entry.createdAt === 'string' && entry.createdAt !== '') {
+    const parsed = Date.parse(entry.createdAt);
+    createdAtMs = Number.isFinite(parsed) ? parsed : null;
+  }
+  return {
+    price: price !== null && price > 0 ? price : null,
+    liquidity: numOrNull(entry.liquidity),
+    createdAtMs,
+    launchpad: typeof entry.launchpad === 'string' && entry.launchpad !== '' ? entry.launchpad : null,
+  };
+}
+
+/**
  * Pull the USD price for one mint out of a Jupiter price/v3 reply. The
  * live shape is a flat map keyed by mint, each entry carrying `usdPrice`:
  * { "<mint>": { usdPrice: <number>, priceChange24h: <number>, ... } }.
@@ -43,12 +87,7 @@ function numOrNull(value: unknown): number | null {
  * price", not an error.
  */
 export function parseJupiterPrice(data: unknown, mint: string): number | null {
-  if (!isRecord(data)) return null;
-  const root = isRecord(data.data) ? data.data : data;
-  const entry = root[mint];
-  if (!isRecord(entry)) return null;
-  const price = numOrNull(entry.usdPrice) ?? numOrNull(entry.price);
-  return price !== null && price > 0 ? price : null;
+  return parseJupiterTokenInfo(data, mint)?.price ?? null;
 }
 
 export class JupiterError extends Error {
@@ -59,7 +98,7 @@ export class JupiterError extends Error {
 }
 
 export class JupiterClient {
-  private cache = new Map<string, { at: number; price: number | null }>();
+  private cache = new Map<string, { at: number; info: JupiterTokenInfo | null }>();
   private lastCallAt = 0;
   private fetchImpl: typeof fetch;
   private fetchTimeoutMs: number;
@@ -77,15 +116,16 @@ export class JupiterClient {
   }
 
   /**
-   * The live USD price for a mint, or null when Jupiter lists no price
-   * for it. A timeout, a 429 or any other failure throws a JupiterError,
-   * and the caller answers without the second price instead of failing
-   * the whole check. Results are cached for 60 seconds.
+   * Everything Jupiter knows about one mint — price, liquidity, created
+   * date, launchpad — or null when Jupiter lists no entry for the mint.
+   * A timeout, a 429 or any other failure throws a JupiterError, and the
+   * caller answers without the second source instead of failing the whole
+   * check. Results are cached for 60 seconds.
    */
-  async getPrice(mint: string): Promise<number | null> {
+  async getTokenInfo(mint: string): Promise<JupiterTokenInfo | null> {
     const key = mint.trim();
     const hit = this.cache.get(key);
-    if (hit !== undefined && Date.now() - hit.at < CACHE_TTL_MS) return hit.price;
+    if (hit !== undefined && Date.now() - hit.at < CACHE_TTL_MS) return hit.info;
 
     await this.throttle();
     let res: Response;
@@ -109,8 +149,19 @@ export class JupiterClient {
     } catch {
       throw new JupiterError('Jupiter answered with something that is not JSON');
     }
-    const price = parseJupiterPrice(data, key);
-    this.cache.set(key, { at: Date.now(), price });
-    return price;
+    const info = parseJupiterTokenInfo(data, key);
+    this.cache.set(key, { at: Date.now(), info });
+    return info;
+  }
+
+  /**
+   * The live USD price for a mint, or null when Jupiter lists no price
+   * for it. A timeout, a 429 or any other failure throws a JupiterError,
+   * and the caller answers without the second price instead of failing
+   * the whole check. Results are cached for 60 seconds.
+   */
+  async getPrice(mint: string): Promise<number | null> {
+    const info = await this.getTokenInfo(mint);
+    return info?.price ?? null;
   }
 }
