@@ -157,6 +157,30 @@ launches itself — the `/new` feed lists the newest tokens with a
 Dexscreener profile, which is a snapshot when you ask, not a live stream
 to alert on.
 
+## Watchlist and price alerts (per chat)
+
+Follow a token from inside Telegram — no env vars needed:
+
+```
+/watch <mint address>   follow a token in this chat
+/unwatch <mint address> stop following it
+/watchlist              what this chat follows, with last price and score
+```
+
+A mint, a pair address or a Dexscreener link all work, and a mint
+pasted with words around it still gets found. Every 5 minutes the bot
+re-checks each followed token and pings the chat when:
+
+- its price moved 20% or more up or down since the last check, or
+- its score moved 10 points or more, or newly reached 70.
+
+One alert per crossing — the stored price and score are updated after
+each round, so the same move never pings twice. A token with no pool
+yet is still watched for its Jupiter price. Up to 10 tokens per chat.
+Watchlists live in `watchlists.json` next to the bot (git-ignored, never
+committed) and survive restarts. This is alerts and tracking only — the
+bot never trades, holds no wallet and no keys.
+
 ## Tests
 
 ```bash
@@ -178,6 +202,7 @@ src/
   score.ts        transparent 0–100 scorer, same spirit as the radar model
   verdict.ts      plain-words messages
   watch.ts        watchlist poller, off by default
+  watchlists.ts   per-chat watchlists: storage, alert rules, /watch data
 test/
   score.test.ts   unit tests (node --test)
   smoke.ts        live check against all three sources, no Telegram token needed
