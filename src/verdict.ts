@@ -57,7 +57,7 @@ export const HELP_TEXT = [
   '',
   'How I score: I read the token’s biggest Solana pool on Dexscreener — the money in the pool, how much changed hands in the last day, how old the pair is, how the price moved, who was buying and who was selling, and how the token’s total value stacks up against its liquidity — and turn all of that into a score out of 100. 70 and above looks solid, 45–69 means be careful, and under 45 is high risk.',
   '',
-  'Every report also carries a safety check from RugCheck — a risk score out of 100, whether the mint and freeze authority are still live, who the biggest holder is, and how much of the liquidity is locked — plus a second price from Jupiter, so one pool’s price is never the only word on it. Dexscreener still doesn’t publish a token’s all-time high or its launch market cap, so you won’t see those two in my report — I never guess a number I don’t have. A good score is a good sign, never a promise. Always check for yourself before you buy anything.',
+  'Every report also carries a safety check from RugCheck — a risk score out of 100, whether the mint and freeze authority are still live, who the biggest holder is, and how much of the liquidity is locked — plus a second price from Jupiter, so one pool’s price is never the only word on it. Dexscreener still doesn’t publish a token’s all-time high or its launch market cap, so you won’t see those two in my report — I never guess a number I don’t have. If Dexscreener has no trading pair for a token yet, I’ll still tell you what Jupiter and RugCheck know about it — just without a score, since there’s no pool to score. A good score is a good sign, never a promise. Always check for yourself before you buy anything.',
 ].join('\n');
 
 /** A line on what people actually did with the coin in the last 24h. */
@@ -268,6 +268,116 @@ export function notFoundMessage(input: string): string {
     '',
     "It's worth double-checking what you pasted — I take a token mint address, a pair address, or a Dexscreener link, and the token has to actually trade on a Solana DEX like Raydium, Orca or PumpSwap. Brand-new tokens can take a few minutes to show up on Dexscreener, so if it only just launched, give it a little time and try again.",
   ].join('\n');
+}
+
+/** What the fallback reply can show, when Dexscreener has no pair but Jupiter or RugCheck know the token. */
+export interface FallbackExtras {
+  /** Jupiter's price, or null when Jupiter lists no price for the token. */
+  jupiterPrice: number | null;
+  /** True when Jupiter didn't answer at all. */
+  jupiterError: boolean;
+  /** Liquidity in USD from Jupiter, or null when Jupiter doesn't report it. */
+  jupiterLiquidity: number | null;
+  /** Created date in ms from Jupiter, or null when Jupiter doesn't report it. */
+  jupiterCreatedAtMs: number | null;
+  /** Launchpad from Jupiter (e.g. "pump.fun"), or null. */
+  jupiterLaunchpad: string | null;
+  /** 'ok' = RugCheck reported; 'not-found' = RugCheck has never seen the token; 'error' = RugCheck didn't answer. */
+  rugState: 'ok' | 'not-found' | 'error';
+  /** RugCheck score_normalised, the 0-100 risk gauge. Null when the report omits it. */
+  riskScore: number | null;
+  /** Names of the risks RugCheck flagged. */
+  riskNames: string[];
+  /** True when any flagged risk is danger-level, not just a warning. */
+  riskDanger: boolean;
+  /** Mint authority: true = still live, false = revoked, null = report doesn't say. */
+  mintAuthorityLive: boolean | null;
+  /** Freeze authority: true = still live, false = revoked, null = report doesn't say. */
+  freezeAuthorityLive: boolean | null;
+  /** Share of supply the single biggest holder owns, in per cent. */
+  topHolderPct: number | null;
+  /** Total holder count, when RugCheck reports it. */
+  holders: number | null;
+}
+
+/**
+ * The "basic read" reply for a token Dexscreener has no trading pair for,
+ * when Jupiter or RugCheck still know it. No 0–100 score — there is no pool
+ * to score — and only numbers the sources actually returned. What a source
+ * did not return is said plainly, never guessed.
+ */
+export function fallbackMessage(input: string, extras: FallbackExtras): string {
+  const lines: string[] = [];
+  lines.push(
+    `I found this token, but Dexscreener has no trading pair for ${input} — so there's no pool for me to score, and I can't give you a score out of 100 this time.`,
+  );
+  lines.push('');
+  lines.push("Here's what I could find instead:");
+  if (extras.jupiterPrice !== null) {
+    lines.push(`💲 Price (Jupiter): ${fmtPrice(extras.jupiterPrice)}`);
+  } else if (extras.jupiterError) {
+    lines.push("💲 Price: Jupiter didn't answer this time, so I have no price to show you.");
+  } else {
+    lines.push('💲 Price: Jupiter lists no price for this token.');
+  }
+  if (extras.jupiterLiquidity !== null) {
+    lines.push(`💧 Liquidity (Jupiter): ${usd(extras.jupiterLiquidity)}`);
+  }
+  if (extras.jupiterCreatedAtMs !== null || extras.jupiterLaunchpad !== null) {
+    const createdBit =
+      extras.jupiterCreatedAtMs !== null ? `created ${formatDate(extras.jupiterCreatedAtMs)}` : 'created date unknown';
+    const launchBit =
+      extras.jupiterLaunchpad !== null ? `, launched on ${extras.jupiterLaunchpad}` : '';
+    lines.push(`🕐 Token age: ${createdBit}${launchBit}`);
+  }
+  if (extras.rugState === 'error') {
+    lines.push("🔒 Safety check: the risk check didn't answer this time, so I can't tell you who holds it or whether the mint authority is live.");
+  } else if (extras.rugState === 'not-found') {
+    lines.push("🔒 Safety check: RugCheck has no report for this token yet, so I can't tell you who holds it or whether the mint authority is live.");
+  } else {
+    const bits: string[] = [];
+    if (extras.riskScore !== null) {
+      const riskWord =
+        extras.riskNames.length === 0
+          ? 'no red flags'
+          : extras.riskNames.length === 1
+            ? extras.riskDanger
+              ? `one red flag (${extras.riskNames[0]})`
+              : `one warning (${extras.riskNames[0]})`
+            : `${extras.riskNames.length} warnings (${extras.riskNames.slice(0, 2).join(', ')})`;
+      bits.push(`risk ${extras.riskScore}/100 — ${riskWord}`);
+    }
+    if (extras.mintAuthorityLive === false && extras.freezeAuthorityLive === false) {
+      bits.push('Mint and freeze authority are both gone, so no one can mint more or freeze your tokens.');
+    } else {
+      if (extras.mintAuthorityLive === true) {
+        bits.push('Mint authority is still live — new tokens can be minted.');
+      }
+      if (extras.freezeAuthorityLive === true) {
+        bits.push('Freeze authority is still live — tokens can be frozen.');
+      }
+    }
+    if (extras.topHolderPct !== null) {
+      const holdersBit =
+        extras.holders !== null ? ` across ${extras.holders.toLocaleString('en-US')} holders` : '';
+      bits.push(`Biggest holder owns ${extras.topHolderPct.toFixed(1)}% of supply${holdersBit}.`);
+    }
+    lines.push(
+      bits.length > 0
+        ? `🔒 Safety check (RugCheck): ${bits.join(' ')}`
+        : '🔒 Safety check (RugCheck): the report came back, but with nothing I can read — take that as a reason to look closer yourself.',
+    );
+  }
+  lines.push('');
+  lines.push(
+    'No pool means no score — and no price move, volume or trades to read either. If the token only just launched, give it a little time and try again: once it trades on a Solana DEX I can give you the full read.',
+  );
+  lines.push('');
+  lines.push(
+    'This is not financial advice — just what Jupiter and RugCheck could tell me about a token Dexscreener has no pair for. Always do your own checking before you buy anything.',
+  );
+  const text = lines.join('\n');
+  return text.length > 4000 ? `${text.slice(0, 3997)}...` : text;
 }
 
 /** Reply when a pasted Dexscreener link is for a chain the bot doesn't cover. */
