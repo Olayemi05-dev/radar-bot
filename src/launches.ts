@@ -20,6 +20,8 @@ const CACHE_TTL_MS = 60_000;
 const MIN_GAP_MS = 300;
 /** A profiles request that takes longer than this is abandoned, not waited on forever. */
 const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
+/** Wait this long before the one retry after a timeout or network failure. */
+const RETRY_DELAY_MS = 2_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -58,10 +60,16 @@ export class LaunchesClient {
   private lastCallAt = 0;
   private fetchImpl: typeof fetch;
   private fetchTimeoutMs: number;
+  private retryDelayMs: number;
 
-  constructor(fetchImpl: typeof fetch = fetch, fetchTimeoutMs: number = DEFAULT_FETCH_TIMEOUT_MS) {
+  constructor(
+    fetchImpl: typeof fetch = fetch,
+    fetchTimeoutMs: number = DEFAULT_FETCH_TIMEOUT_MS,
+    retryDelayMs: number = RETRY_DELAY_MS,
+  ) {
     this.fetchImpl = fetchImpl;
     this.fetchTimeoutMs = fetchTimeoutMs;
+    this.retryDelayMs = retryDelayMs;
   }
 
   /** Wait until at least MIN_GAP_MS have passed since the last request. */
@@ -72,42 +80,61 @@ export class LaunchesClient {
   }
 
   /**
+   * One profiles request. Throws the raw fetch error on a timeout or
+   * network failure (those are retry cases); throws a LaunchesError on a
+   * bad status or a non-JSON reply (those are real answers, not retries).
+   */
+  private async fetchProfilesOnce(): Promise<unknown> {
+    await this.throttle();
+    const res = await this.fetchImpl(`${API_BASE}/token-profiles/latest/v1`, {
+      headers: { accept: 'application/json' },
+      // A stalled profiles request must fail fast: without this the
+      // bot can sit on /new forever while the user waits for a reply.
+      signal: AbortSignal.timeout(this.fetchTimeoutMs),
+    });
+    if (!res.ok) {
+      throw new LaunchesError(`Dexscreener answered ${res.status} for the newest launches`);
+    }
+    try {
+      return await res.json();
+    } catch {
+      throw new LaunchesError('Dexscreener answered with something that is not JSON');
+    }
+  }
+
+  /**
    * The newest Solana token addresses with a Dexscreener profile, newest
    * first, up to `count`. The whole list is cached for 60 seconds, so a
    * second /new within a minute reuses it and never touches the network.
-   * Throws a LaunchesError when Dexscreener doesn't answer — the caller
-   * answers with one honest line instead of a feed.
+   * A timeout or network failure is retried ONCE after a short wait — one
+   * slow moment must not blank the whole feed. A bad status, a non-JSON
+   * reply, or a 200 with no usable profiles is a real answer, not a retry
+   * case. Throws a LaunchesError when Dexscreener doesn't answer — the
+   * caller answers with one honest line instead of a feed.
    */
   async getLatestSolana(count = 5): Promise<string[]> {
     if (this.cache !== null && Date.now() - this.cache.at < CACHE_TTL_MS) {
       return this.cache.addresses.slice(0, count);
     }
-    await this.throttle();
-    let res: Response;
-    try {
-      res = await this.fetchImpl(`${API_BASE}/token-profiles/latest/v1`, {
-        headers: { accept: 'application/json' },
-        // A stalled profiles request must fail fast: without this the
-        // bot can sit on /new forever while the user waits for a reply.
-        signal: AbortSignal.timeout(this.fetchTimeoutMs),
-      });
-    } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        throw new LaunchesError(`Dexscreener did not answer within ${this.fetchTimeoutMs / 1000}s`);
+    let lastFetchError: unknown = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) {
+        await new Promise((resolve) => setTimeout(resolve, this.retryDelayMs));
       }
-      throw new LaunchesError(`could not reach Dexscreener: ${err instanceof Error ? err.message : String(err)}`);
+      try {
+        const addresses = parseLatestProfiles(await this.fetchProfilesOnce());
+        this.cache = { at: Date.now(), addresses };
+        return addresses.slice(0, count);
+      } catch (err) {
+        if (err instanceof LaunchesError) throw err;
+        lastFetchError = err;
+      }
     }
-    if (!res.ok) {
-      throw new LaunchesError(`Dexscreener answered ${res.status} for the newest launches`);
+    if (lastFetchError instanceof Error && lastFetchError.name === 'AbortError') {
+      throw new LaunchesError(`Dexscreener did not answer within ${this.fetchTimeoutMs / 1000}s`);
     }
-    let data: unknown;
-    try {
-      data = await res.json();
-    } catch {
-      throw new LaunchesError('Dexscreener answered with something that is not JSON');
-    }
-    const addresses = parseLatestProfiles(data);
-    this.cache = { at: Date.now(), addresses };
-    return addresses.slice(0, count);
+    throw new LaunchesError(
+      `could not reach Dexscreener: ${lastFetchError instanceof Error ? lastFetchError.message : String(lastFetchError)}`,
+    );
   }
 }
