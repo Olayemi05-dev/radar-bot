@@ -37,9 +37,28 @@ export const CHECKING_TEXT =
 export const NEW_CHECKING_TEXT =
   "🆕 Pulling the newest Solana launches — give me a moment and they'll be right here.";
 
+/**
+ * Where a stuck user can reach Olayemi05: his Telegram.
+ * Kept in one place so the contact can change without touching the
+ * messages that use it.
+ */
+export const SUPPORT_LINK = 'https://t.me/Olayemi05';
+
+/** The /support reply: short, in the bot's voice, with a tappable link to Olayemi05. */
+export const SUPPORT_TEXT = [
+  "Stuck, or got a question I can't answer? Message Olayemi05 — he'll take it from here.",
+  '',
+  `💬 ${SUPPORT_LINK}`,
+].join('\n');
+
+/** One short line for dead-end replies, pointing a stuck user at /support. */
+export const SUPPORT_LINE =
+  'Still stuck? Type /support — Olayemi05 answers questions at https://t.me/Olayemi05.';
+
 /** When the newest-launches feed itself doesn't answer. */
 export const LAUNCHES_ERROR_TEXT =
-  "I couldn't pull the newest launches just now — Dexscreener didn't answer me. Give it a minute and try /new again.";
+  "I couldn't pull the newest launches just now — Dexscreener didn't answer me. Give it a minute and try /new again.\n\n" +
+  SUPPORT_LINE;
 
 /** When the feed answers but lists no Solana token at all. */
 export const LAUNCHES_EMPTY_TEXT =
@@ -106,6 +125,8 @@ export const START_TEXT = [
   '',
   'Or type /watch followed by a mint to follow a token — I’ll ping you here if its price moves 20% or its score moves 10 points.',
   '',
+  'Stuck on something? Type /support and I’ll point you to Olayemi05.',
+  '',
   'Type /help any time to see everything I can do.',
 ].join('\n');
 
@@ -117,6 +138,7 @@ export const HELP_TEXT = [
   '/watch <mint address> — follow a token in this chat. I’ll ping you here if its price moves 20% either way, its score moves 10 points, or it newly reaches 70. Up to 10 tokens per chat.',
   '/unwatch <mint address> — stop following a token.',
   '/watchlist — what this chat follows, each with its last price and score.',
+  '/support — stuck, or got a question I can’t answer? Message Olayemi05 directly.',
   '/start — a quick hello, and how to use me.',
   '/help — this list.',
   '',
@@ -337,6 +359,8 @@ export function notFoundMessage(input: string): string {
     `I couldn't find a Solana trading pair for ${input}, so there's nothing for me to score yet.`,
     '',
     "It's worth double-checking what you pasted — I take a token mint address, a pair address, or a Dexscreener link, and the token has to actually trade on a Solana DEX like Raydium, Orca or PumpSwap. Brand-new tokens can take a few minutes to show up on Dexscreener, so if it only just launched, give it a little time and try again.",
+    '',
+    SUPPORT_LINE,
   ].join('\n');
 }
 
@@ -446,6 +470,8 @@ export function fallbackMessage(input: string, extras: FallbackExtras): string {
   lines.push(
     'This is not financial advice — just what Jupiter and RugCheck could tell me about a token Dexscreener has no pair for. Always do your own checking before you buy anything.',
   );
+  lines.push('');
+  lines.push(SUPPORT_LINE);
   const text = lines.join('\n');
   return text.length > 4000 ? `${text.slice(0, 3997)}...` : text;
 }
