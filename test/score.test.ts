@@ -8,22 +8,27 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DexscreenerClient, DexscreenerError, isMintAddress, pairFacts, parseDexscreenerUrl, pickPair, type DexPair, type PairFacts } from '../src/dexscreener.ts';
-import { handleUpdate, extractInput, noteCheck } from '../src/handler.ts';
+import { handleUpdate, checkToken, extractInput, noteCheck } from '../src/handler.ts';
 import { JupiterClient, parseJupiterPrice, parseJupiterTokenInfo, type JupiterTokenInfo } from '../src/jupiter.ts';
+import { LaunchesClient, LaunchesError, parseLatestProfiles } from '../src/launches.ts';
 import { RugCheckClient, lpLockedFor, parseRugCheckReport, type RugCheckFacts } from '../src/rugcheck.ts';
 import { scoreToken, verdictFor } from '../src/score.ts';
 import { readStats, recordCheck } from '../src/stats.ts';
 import { TelegramClient, TelegramError } from '../src/telegram.ts';
 import {
   CHECKING_TEXT,
+  LAUNCHES_ERROR_TEXT,
+  NEW_CHECKING_TEXT,
   checkMessage,
   fallbackMessage,
+  launchesMessage,
   nonSolanaMessage,
   notFoundMessage,
   safetyLines,
   socialsLines,
   tradesLine,
   type FallbackExtras,
+  type LaunchEntry,
   type SafetyExtras,
 } from '../src/verdict.ts';
 
@@ -1778,6 +1783,384 @@ describe('Dexscreener-empty fallback', () => {
       assert.ok(sent[1]!.text.includes('Jupiter lists no price for this token'), sent[1]!.text);
       assert.ok(sent[1]!.text.includes('Liquidity (Jupiter): $1,721'), sent[1]!.text);
       assert.equal(readStats(path).checks, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('parseLatestProfiles', () => {
+  // Two real Solana mints from the live feed (2026-12-11).
+  const mintA = '8hDKCWvoEsYhuVUgAnHAAGMh6suLGeTvNMKkhjHpump';
+  const mintB = '567f47nbZJqnatd7xNJXyMFQLTd3k2R1arr2UmQipump';
+
+  it('keeps Solana profiles newest-first and skips everything else', () => {
+    const data = [
+      { chainId: 'solana', tokenAddress: mintA },
+      { chainId: 'ethereum', tokenAddress: '0x1234567890abcdef1234567890abcdef12345678' },
+      { chainId: 'solana', tokenAddress: mintB },
+      { chainId: 'bsc', tokenAddress: mintA },
+      { chainId: 'solana', tokenAddress: mintA }, // duplicate
+    ];
+    assert.deepEqual(parseLatestProfiles(data), [mintA, mintB]);
+  });
+
+  it('skips malformed entries without failing', () => {
+    const data = [
+      null,
+      'junk',
+      42,
+      { chainId: 'solana' },
+      { chainId: 'solana', tokenAddress: 123 },
+      { chainId: 'solana', tokenAddress: 'not-an-address' },
+      { tokenAddress: mintA },
+      { chainId: 'solana', tokenAddress: mintA },
+    ];
+    assert.deepEqual(parseLatestProfiles(data), [mintA]);
+  });
+
+  it('returns an empty list for a non-array reply or an empty array', () => {
+    assert.deepEqual(parseLatestProfiles(null), []);
+    assert.deepEqual(parseLatestProfiles({ pairs: [] }), []);
+    assert.deepEqual(parseLatestProfiles([]), []);
+  });
+});
+
+describe('LaunchesClient', () => {
+  function fakeFetch(status: number, body: unknown, calls?: { count: number }): typeof fetch {
+    return (async () => {
+      if (calls !== undefined) calls.count += 1;
+      return {
+        ok: status >= 200 && status < 300,
+        status,
+        json: async () => body,
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+  }
+
+  const mintA = '8hDKCWvoEsYhuVUgAnHAAGMh6suLGeTvNMKkhjHpump';
+  const mintB = '567f47nbZJqnatd7xNJXyMFQLTd3k2R1arr2UmQipump';
+  const mintC = 'Ais1D9iQ4EQ16pZYTdKVqX41bTNwhSw9dRT59CTJpump';
+
+  it('returns the newest Solana addresses, up to the count asked for', async () => {
+    const client = new LaunchesClient(
+      fakeFetch(200, [
+        { chainId: 'solana', tokenAddress: mintA },
+        { chainId: 'solana', tokenAddress: mintB },
+        { chainId: 'solana', tokenAddress: mintC },
+        { chainId: 'bsc', tokenAddress: mintA },
+      ]),
+    );
+    assert.deepEqual(await client.getLatestSolana(2), [mintA, mintB]);
+    assert.deepEqual(await client.getLatestSolana(5), [mintA, mintB, mintC]);
+  });
+
+  it('caches the list for 60s: a second call never touches the network', async () => {
+    const calls = { count: 0 };
+    const client = new LaunchesClient(
+      fakeFetch(200, [{ chainId: 'solana', tokenAddress: mintA }], calls),
+    );
+    await client.getLatestSolana(5);
+    await client.getLatestSolana(5);
+    assert.equal(calls.count, 1);
+  });
+
+  it('throws a LaunchesError when Dexscreener answers with an error', async () => {
+    const client = new LaunchesClient(fakeFetch(500, { error: 'boom' }));
+    await assert.rejects(() => client.getLatestSolana(5), LaunchesError);
+  });
+
+  it('returns however many Solana profiles there are when fewer than asked', async () => {
+    const client = new LaunchesClient(fakeFetch(200, [{ chainId: 'solana', tokenAddress: mintA }]));
+    assert.deepEqual(await client.getLatestSolana(5), [mintA]);
+  });
+});
+
+describe('launchesMessage', () => {
+  const mintA = '8hDKCWvoEsYhuVUgAnHAAGMh6suLGeTvNMKkhjHpump';
+  const mintB = '567f47nbZJqnatd7xNJXyMFQLTd3k2R1arr2UmQipump';
+
+  function scored(over: Partial<LaunchEntry> = {}): LaunchEntry {
+    return {
+      kind: 'scored',
+      name: 'TwoStrangers',
+      symbol: 'TWO',
+      mint: mintA,
+      priceUsd: 0.001412,
+      liquidityUsd: 158_539,
+      score: 64,
+      verdict: 'careful',
+      ...over,
+    } as LaunchEntry;
+  }
+
+  it('shows each scored launch with name, score, verdict, price, liquidity and mint', () => {
+    const text = launchesMessage([
+      scored(),
+      scored({ name: 'Bonk', symbol: 'BONK', mint: mintB, priceUsd: 0.00000186, liquidityUsd: 2_000_000, score: 69, verdict: 'careful' }),
+    ]);
+    assert.ok(text.includes('🆕 Newest Solana launches'), text);
+    assert.ok(text.includes('1. TwoStrangers (TWO) — 64/100 · ⚠️ Be careful'), text);
+    assert.ok(text.includes('$0.00141'), text);
+    assert.ok(text.includes('$158,539'), text);
+    assert.ok(text.includes(mintA), text);
+    assert.ok(text.includes('2. Bonk (BONK) — 69/100'), text);
+    assert.ok(text.includes(mintB), text);
+    assert.ok(text.includes('newest tokens with a Dexscreener profile'), text);
+  });
+
+  it('shows a no-pool entry with no invented score', () => {
+    const text = launchesMessage([{ kind: 'fallback', mint: mintA, priceUsd: 0.00000193, liquidityUsd: 1721 }]);
+    assert.ok(text.includes('No pool yet'), text);
+    assert.ok(text.includes('$0.00000193'), text);
+    assert.ok(text.includes('$1,721'), text);
+    assert.ok(text.includes(mintA), text);
+    assert.ok(!text.includes('/100'), 'a feed with only a no-pool entry must show no score');
+  });
+
+  it('says so honestly when no launch could be read', () => {
+    const text = launchesMessage([]);
+    assert.ok(text.includes("couldn't read any of them"), text);
+  });
+});
+
+describe('checkToken', () => {
+  function fakeDexList(pairs: PairFacts[] | null, err?: Error): DexscreenerClient {
+    return {
+      solanaPairs: async () => {
+        if (err !== undefined) throw err;
+        return pairs;
+      },
+    } as unknown as DexscreenerClient;
+  }
+
+  function fakeRug(report: RugCheckFacts | null, err?: Error): RugCheckClient {
+    return {
+      getReport: async () => {
+        if (err !== undefined) throw err;
+        return report;
+      },
+    } as unknown as RugCheckClient;
+  }
+
+  function fakeJup(price: number | null, err?: Error): JupiterClient {
+    return {
+      getPrice: async () => {
+        if (err !== undefined) throw err;
+        return price;
+      },
+      getTokenInfo: async () => {
+        if (err !== undefined) throw err;
+        return price === null ? null : { price, liquidity: null, createdAtMs: null, launchpad: null };
+      },
+    } as unknown as JupiterClient;
+  }
+
+  const twoMint = '7jHGjfwer6d7eMjvPuHJdxpRxsQk7TDZ7BxVyHEFpump';
+
+  it('returns a scored outcome with facts, result and extras', async () => {
+    const outcome = await checkToken(
+      twoMint,
+      fakeDexList([facts({ tokenName: 'TwoStrangers', tokenSymbol: 'TWO', tokenMint: twoMint })]),
+      fakeRug(null),
+      fakeJup(0.00141),
+    );
+    assert.equal(outcome.kind, 'scored');
+    if (outcome.kind === 'scored') {
+      assert.equal(outcome.facts.tokenSymbol, 'TWO');
+      assert.ok(outcome.result.score >= 0 && outcome.result.score <= 100);
+    }
+  });
+
+  it('returns an error outcome when Dexscreener throws, instead of throwing', async () => {
+    const outcome = await checkToken(
+      twoMint,
+      fakeDexList(null, new Error('Dexscreener answered 500')),
+      fakeRug(null),
+      fakeJup(null),
+    );
+    assert.equal(outcome.kind, 'error');
+  });
+});
+
+describe('handler /new', () => {
+  function tmpStatsPath(): { dir: string; path: string } {
+    const dir = mkdtempSync(join(tmpdir(), 'radar-bot-new-'));
+    return { dir, path: join(dir, 'stats.json') };
+  }
+
+  function fakeTelegram(): { sent: { chatId: number; text: string }[]; client: TelegramClient } {
+    const sent: { chatId: number; text: string }[] = [];
+    const client = {
+      sendMessage: async (chatId: number, text: string) => {
+        sent.push({ chatId, text });
+      },
+    } as unknown as TelegramClient;
+    return { sent, client };
+  }
+
+  function fakeLaunches(addresses: string[], err?: Error): LaunchesClient {
+    return {
+      getLatestSolana: async () => {
+        if (err !== undefined) throw err;
+        return addresses;
+      },
+    } as unknown as LaunchesClient;
+  }
+
+  function fakeDexByMint(byMint: Record<string, PairFacts[] | null>, err?: Error): DexscreenerClient {
+    return {
+      solanaPairs: async (address: string) => {
+        if (err !== undefined) throw err;
+        return byMint[address] ?? null;
+      },
+    } as unknown as DexscreenerClient;
+  }
+
+  function fakeRug(report: RugCheckFacts | null, err?: Error): RugCheckClient {
+    return {
+      getReport: async () => {
+        if (err !== undefined) throw err;
+        return report;
+      },
+    } as unknown as RugCheckClient;
+  }
+
+  function fakeJupBatch(infos: Record<string, JupiterTokenInfo | null>, err?: Error): JupiterClient {
+    return {
+      getPrice: async (mint: string) => {
+        if (err !== undefined) throw err;
+        return infos[mint]?.price ?? null;
+      },
+      getTokenInfo: async (mint: string) => {
+        if (err !== undefined) throw err;
+        return infos[mint] ?? null;
+      },
+      getTokenInfos: async (mints: string[]) => {
+        if (err !== undefined) throw err;
+        return new Map(mints.map((m) => [m, infos[m] ?? null] as const));
+      },
+    } as unknown as JupiterClient;
+  }
+
+  function update(text: string, updateId = 1): Parameters<typeof handleUpdate>[0] {
+    return { update_id: updateId, message: { message_id: 1, chat: { id: 7, type: 'private' }, text } };
+  }
+
+  const mintA = '8hDKCWvoEsYhuVUgAnHAAGMh6suLGeTvNMKkhjHpump';
+  const mintB = '7tTKc4aSsiYzQVcusCrANqNwHd6nKXqQTc4pDp84pump';
+  const jmailInfo: JupiterTokenInfo = {
+    price: 0.00000193,
+    liquidity: 1721,
+    createdAtMs: Date.parse('2025-11-21T15:31:51Z'),
+    launchpad: 'pump.fun',
+  };
+
+  it('returns a feed with a scored line and a no-pool line, and never counts it', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(
+        update('/new'),
+        client,
+        fakeDexByMint({
+          [mintA]: [facts({ tokenName: 'Alpha Token', tokenSymbol: 'ALPHA', tokenMint: mintA, priceUsd: 0.002, liquidityUsd: 50_000 })],
+          [mintB]: null,
+        }),
+        path,
+        fakeRug(null),
+        fakeJupBatch({ [mintB]: jmailInfo }),
+        fakeLaunches([mintA, mintB]),
+      );
+      assert.equal(sent.length, 2, `expected note + feed, got: ${JSON.stringify(sent.map((s) => s.text.slice(0, 60)))}`);
+      assert.equal(sent[0]!.text, NEW_CHECKING_TEXT);
+      assert.ok(sent[1]!.text.includes('🆕 Newest Solana launches'), sent[1]!.text);
+      assert.ok(sent[1]!.text.includes('1. Alpha Token (ALPHA) — '), sent[1]!.text);
+      assert.ok(sent[1]!.text.includes('/100'), sent[1]!.text);
+      assert.ok(sent[1]!.text.includes(mintA), sent[1]!.text);
+      assert.ok(sent[1]!.text.includes('2. No pool yet'), sent[1]!.text);
+      assert.ok(sent[1]!.text.includes('$0.00000193'), sent[1]!.text);
+      assert.ok(sent[1]!.text.includes(mintB), sent[1]!.text);
+      assert.ok(sent[1]!.text.includes('newest tokens with a Dexscreener profile'), sent[1]!.text);
+      assert.equal(readStats(path).checks, 0, 'a /new feed must never count on the private counter');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('answers with one honest line when the profiles feed does not answer', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(
+        update('/new'),
+        client,
+        fakeDexByMint({}),
+        path,
+        fakeRug(null),
+        fakeJupBatch({}),
+        fakeLaunches([], new Error('Dexscreener answered 500 for the newest launches')),
+      );
+      assert.equal(sent.length, 2);
+      assert.equal(sent[1]!.text, LAUNCHES_ERROR_TEXT);
+      assert.equal(readStats(path).checks, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('skips unreadable tokens and says so honestly when none could be read', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(
+        update('/new'),
+        client,
+        fakeDexByMint({}, new Error('Dexscreener answered 500')),
+        path,
+        fakeRug(null),
+        fakeJupBatch({}),
+        fakeLaunches([mintA, mintB]),
+      );
+      assert.equal(sent.length, 2);
+      assert.ok(sent[1]!.text.includes("couldn't read any of them"), sent[1]!.text);
+      assert.equal(readStats(path).checks, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('shows fewer than five when the feed lists fewer Solana launches', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(
+        update('/new'),
+        client,
+        fakeDexByMint({
+          [mintA]: [facts({ tokenName: 'Alpha Token', tokenSymbol: 'ALPHA', tokenMint: mintA })],
+        }),
+        path,
+        fakeRug(null),
+        fakeJupBatch({}),
+        fakeLaunches([mintA]),
+      );
+      assert.equal(sent.length, 2);
+      assert.ok(sent[1]!.text.includes('1. Alpha Token (ALPHA)'), sent[1]!.text);
+      assert.ok(!sent[1]!.text.includes('2. '), 'only one launch was listed, so only one may show');
+      assert.equal(readStats(path).checks, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('/help mentions /new', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(update('/help'), client, fakeDexByMint({}), path, fakeRug(null), fakeJupBatch({}));
+      assert.equal(sent.length, 1);
+      assert.ok(sent[0]!.text.includes('/new'), sent[0]!.text);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
