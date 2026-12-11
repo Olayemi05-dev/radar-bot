@@ -154,6 +154,11 @@ export function isMintAddress(text: string): boolean {
   return /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(text.trim());
 }
 
+/** An EVM-style address: 0x followed by 40 hex characters, as Ethereum and PulseChain use. */
+export function isEvmAddress(text: string): boolean {
+  return /^0x[0-9a-fA-F]{40}$/.test(text.trim());
+}
+
 /**
  * Parse a Dexscreener pair URL: https://dexscreener.com/<chain>/<pairAddress>.
  * Tolerates http, a trailing slash, and a query string or fragment.
@@ -168,7 +173,7 @@ export function parseDexscreenerUrl(text: string): { chain: string; address: str
   const address = match[2]!;
   // A Solana address (base58) or an EVM address (0x + 40 hex) — either is a
   // real Dexscreener pair address. Anything else is not a link to a pair.
-  if (!isMintAddress(address) && !/^0x[0-9a-fA-F]{40}$/.test(address)) return null;
+  if (!isMintAddress(address) && !isEvmAddress(address)) return null;
   return { chain, address };
 }
 
