@@ -1870,6 +1870,71 @@ describe('LaunchesClient', () => {
     await assert.rejects(() => client.getLatestSolana(5), LaunchesError);
   });
 
+  it('retries once when the first fetch times out, then returns the profiles', async () => {
+    const calls = { count: 0 };
+    const timeout = Object.assign(new Error('The operation was aborted due to timeout'), { name: 'AbortError' });
+    const fetchImpl = (async () => {
+      calls.count += 1;
+      if (calls.count === 1) throw timeout;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [{ chainId: 'solana', tokenAddress: mintA }],
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const client = new LaunchesClient(fetchImpl, 10_000, 0);
+    assert.deepEqual(await client.getLatestSolana(5), [mintA]);
+    assert.equal(calls.count, 2, 'one timeout then one good attempt');
+  });
+
+  it('retries once on a plain network failure too', async () => {
+    const calls = { count: 0 };
+    const fetchImpl = (async () => {
+      calls.count += 1;
+      if (calls.count === 1) throw new Error('fetch failed');
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [{ chainId: 'solana', tokenAddress: mintA }],
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const client = new LaunchesClient(fetchImpl, 10_000, 0);
+    assert.deepEqual(await client.getLatestSolana(5), [mintA]);
+    assert.equal(calls.count, 2);
+  });
+
+  it('fails after two timeouts — no third attempt', async () => {
+    const calls = { count: 0 };
+    const fetchImpl = (async () => {
+      calls.count += 1;
+      throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'AbortError' });
+    }) as unknown as typeof fetch;
+    const client = new LaunchesClient(fetchImpl, 10_000, 0);
+    await assert.rejects(
+      () => client.getLatestSolana(5),
+      (err: unknown) => {
+        assert.ok(err instanceof LaunchesError);
+        assert.ok((err as Error).message.includes('did not answer within 10s'), (err as Error).message);
+        return true;
+      },
+    );
+    assert.equal(calls.count, 2, 'one retry only, never a third attempt');
+  });
+
+  it('does not retry a 200 with no usable profiles', async () => {
+    const calls = { count: 0 };
+    const client = new LaunchesClient(fakeFetch(200, [], calls), 10_000, 0);
+    assert.deepEqual(await client.getLatestSolana(5), []);
+    assert.equal(calls.count, 1, 'an empty feed is a real answer, not a retry case');
+  });
+
+  it('does not retry an error status', async () => {
+    const calls = { count: 0 };
+    const client = new LaunchesClient(fakeFetch(500, { error: 'boom' }, calls), 10_000, 0);
+    await assert.rejects(() => client.getLatestSolana(5), LaunchesError);
+    assert.equal(calls.count, 1, 'a 500 is a real answer, not a retry case');
+  });
+
   it('returns however many Solana profiles there are when fewer than asked', async () => {
     const client = new LaunchesClient(fakeFetch(200, [{ chainId: 'solana', tokenAddress: mintA }]));
     assert.deepEqual(await client.getLatestSolana(5), [mintA]);
