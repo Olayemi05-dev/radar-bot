@@ -23,8 +23,10 @@ import {
   UNKNOWN_COMMAND_TEXT,
   checkMessage,
   evmAddressMessage,
+  fallbackMessage,
   nonSolanaMessage,
   notFoundMessage,
+  type FallbackExtras,
   type SafetyExtras,
 } from './verdict.ts';
 
@@ -197,7 +199,40 @@ async function checkAndReply(
     return;
   }
   if (pairs === null || pairs.length === 0) {
-    await tg.sendMessage(chatId, notFoundMessage(address));
+    // Dexscreener knows no pair — but Jupiter or RugCheck may still know
+    // the token (Jmail had a Jupiter price and a RugCheck report while
+    // Dexscreener returned nothing). Ask them before giving up: either
+    // one knowing the token earns the user a basic read instead of a
+    // dead end. Both knowing nothing is the only true not-found.
+    const [rugSettled, jupSettled] = await Promise.allSettled([
+      rug.getReport(address),
+      jup.getTokenInfo(address),
+    ]);
+    const rugReport = rugSettled.status === 'fulfilled' ? rugSettled.value : null;
+    const rugError = rugSettled.status === 'rejected';
+    const jupInfo = jupSettled.status === 'fulfilled' ? jupSettled.value : null;
+    const jupError = jupSettled.status === 'rejected';
+    if (rugReport === null && jupInfo === null) {
+      await tg.sendMessage(chatId, notFoundMessage(address));
+      noteCheck(Date.now() - started, statsPath);
+      return;
+    }
+    const extras: FallbackExtras = {
+      jupiterPrice: jupInfo?.price ?? null,
+      jupiterError: jupError,
+      jupiterLiquidity: jupInfo?.liquidity ?? null,
+      jupiterCreatedAtMs: jupInfo?.createdAtMs ?? null,
+      jupiterLaunchpad: jupInfo?.launchpad ?? null,
+      rugState: rugError ? 'error' : rugReport === null ? 'not-found' : 'ok',
+      riskScore: rugReport?.riskScore ?? null,
+      riskNames: rugReport?.risks.map((r) => r.name) ?? [],
+      riskDanger: rugReport?.risks.some((r) => r.level === 'danger') ?? false,
+      mintAuthorityLive: rugReport?.mintAuthorityLive ?? null,
+      freezeAuthorityLive: rugReport?.freezeAuthorityLive ?? null,
+      topHolderPct: rugReport?.topHolderPct ?? null,
+      holders: rugReport?.holders ?? null,
+    };
+    await tg.sendMessage(chatId, fallbackMessage(address, extras));
     noteCheck(Date.now() - started, statsPath);
     return;
   }
