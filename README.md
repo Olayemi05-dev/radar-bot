@@ -40,6 +40,7 @@ TELEGRAM_BOT_TOKEN=<your token> node src/main.ts
 | --- | --- |
 | `/start` | Welcome, and how to use `/check`. |
 | `/check <address or link>` | Score a Solana token and get a plain-words verdict. |
+| `/new` | The 5 newest Solana launches, each with a quick read. |
 | `/help` | The commands, and how the score works. |
 
 You can also paste any of these on its own — no command needed:
@@ -57,6 +58,26 @@ Example:
 ```
 /check DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263
 ```
+
+## New launches (`/new`)
+
+Type `/new` and the bot shows the 5 newest Solana launches, each with a
+compact read: name and symbol, score out of 100 and one-line verdict,
+price and liquidity, and the mint address on its own line so you can paste
+it for a full `/check`.
+
+The feed reads Dexscreener's token-profiles feed
+(`token-profiles/latest/v1`, newest first) and runs each token through the
+same check pipeline as `/check` — Dexscreener pairs, the 0–100 score, the
+RugCheck safety read and the Jupiter second price. A token Dexscreener has
+no pair for yet gets the same basic read as a `/check` fallback (Jupiter
+price and liquidity, RugCheck risk) with "no pool yet" and no score.
+
+Honest limit: the feed lists the newest tokens **with a Dexscreener
+profile**, not literally every new pump.fun token — the bot says so in
+every feed reply. A single token nobody can read is skipped, never
+allowed to kill the whole feed. `/new` replies never count on the
+private check counter.
 
 ## What the verdict means
 
@@ -131,9 +152,10 @@ It alerts when a watched token first clears the bar, or when its score moves
 by 10 or more. Scores live in memory only — restarting the bot forgets what
 it already alerted.
 
-Note: Dexscreener's public API has no "newest pairs" feed (its
-token-profiles and token-boosts endpoints 404), so watch mode watches a list
-you choose rather than discovering launches itself.
+Note: watch mode still watches a list you choose rather than discovering
+launches itself — the `/new` feed lists the newest tokens with a
+Dexscreener profile, which is a snapshot when you ask, not a live stream
+to alert on.
 
 ## Tests
 
@@ -152,6 +174,7 @@ src/
   dexscreener.ts  Dexscreener client: Solana pairs per mint, 60s cache
   rugcheck.ts     RugCheck client: risk report per mint, 60s cache
   jupiter.ts      Jupiter client: second price per mint, 60s cache
+  launches.ts     Newest launches: Dexscreener token-profiles feed, 60s cache
   score.ts        transparent 0–100 scorer, same spirit as the radar model
   verdict.ts      plain-words messages
   watch.ts        watchlist poller, off by default
