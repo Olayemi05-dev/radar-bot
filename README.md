@@ -100,6 +100,13 @@ bot never fills in a number it doesn't have. Two fields you won't see:
 **ATH and Launch MC** — Dexscreener's public API doesn't publish them, so
 the bot can't show them and won't guess them.
 
+If Dexscreener has no trading pair for a token at all, the bot doesn't give
+up: when Jupiter or RugCheck still know the token, it sends a basic read
+instead — Jupiter's price, liquidity, created date and launchpad, plus the
+RugCheck risk read — and says plainly there's no pool to score, so no
+0–100 score that time. When neither source knows the token either, it says
+so and suggests trying again later.
+
 ### What it does NOT check
 
 The 0–100 score itself reads Dexscreener pair data only — RugCheck is
