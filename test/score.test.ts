@@ -30,6 +30,9 @@ import {
   notFoundMessage,
   safetyLines,
   socialsLines,
+  SUPPORT_LINE,
+  SUPPORT_LINK,
+  SUPPORT_TEXT,
   tradesLine,
   watchAddedMessage,
   watchAlertMessage,
@@ -2893,6 +2896,163 @@ describe('handler /watch', () => {
       assert.ok(sent[0]!.text.includes('/watch'), sent[0]!.text);
       assert.ok(sent[0]!.text.includes('/unwatch'), sent[0]!.text);
       assert.ok(sent[0]!.text.includes('/watchlist'), sent[0]!.text);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('support', () => {
+  function tmpStatsPath(): { dir: string; path: string } {
+    const dir = mkdtempSync(join(tmpdir(), 'radar-bot-support-'));
+    return { dir, path: join(dir, 'stats.json') };
+  }
+
+  function fakeTelegram(): { sent: { chatId: number; text: string }[]; client: TelegramClient } {
+    const sent: { chatId: number; text: string }[] = [];
+    const client = {
+      sendMessage: async (chatId: number, text: string) => {
+        sent.push({ chatId, text });
+      },
+    } as unknown as TelegramClient;
+    return { sent, client };
+  }
+
+  function fakeDexEmpty(): DexscreenerClient {
+    return { solanaPairs: async () => null } as unknown as DexscreenerClient;
+  }
+
+  function fakeDexError(): DexscreenerClient {
+    return {
+      solanaPairs: async () => {
+        throw new Error('Dexscreener answered 500');
+      },
+    } as unknown as DexscreenerClient;
+  }
+
+  function fakeRug(): RugCheckClient {
+    return { getReport: async () => null } as unknown as RugCheckClient;
+  }
+
+  function fakeJupInfo(): JupiterClient {
+    return {
+      getPrice: async () => null,
+      getTokenInfo: async () => null,
+    } as unknown as JupiterClient;
+  }
+
+  function update(text: string, updateId = 1): Parameters<typeof handleUpdate>[0] {
+    return { update_id: updateId, message: { message_id: 1, chat: { id: 7, type: 'private' }, text } };
+  }
+
+  it('/support replies with the link to the maker', () => {
+    assert.ok(SUPPORT_TEXT.includes(SUPPORT_LINK), SUPPORT_TEXT);
+    assert.ok(SUPPORT_TEXT.includes('https://t.me/Olayemi05'), SUPPORT_TEXT);
+    assert.ok(SUPPORT_TEXT.split('\n').length <= 5, 'the /support reply stays short');
+  });
+
+  it('the not-found reply carries the support line', () => {
+    const text = notFoundMessage('SomeAddress11111111111111111111111111');
+    assert.ok(text.includes(SUPPORT_LINE), text);
+    assert.ok(text.includes('/support'), text);
+    assert.ok(text.includes('t.me/Olayemi05'), text);
+  });
+
+  it('the fallback reply carries the support line', () => {
+    const text = fallbackMessage('7tTKc4aSsiYzQVcusCrANqNwHd6nKXqQTc4pDp84pump', {
+      jupiterPrice: 0.00000193,
+      jupiterError: false,
+      jupiterLiquidity: 1721,
+      jupiterCreatedAtMs: Date.parse('2025-11-21T15:31:51Z'),
+      jupiterLaunchpad: 'pump.fun',
+      rugState: 'ok',
+      riskScore: 1,
+      riskNames: [],
+      riskDanger: false,
+      mintAuthorityLive: false,
+      freezeAuthorityLive: false,
+      topHolderPct: 4.2,
+      holders: 17341,
+    });
+    assert.ok(text.includes(SUPPORT_LINE), text);
+  });
+
+  it('the /new failure reply carries the support line', () => {
+    assert.ok(LAUNCHES_ERROR_TEXT.includes(SUPPORT_LINE), LAUNCHES_ERROR_TEXT);
+  });
+
+  it('a scored reply never carries the support line', () => {
+    const f = facts();
+    const text = checkMessage(f, scoreToken(f));
+    assert.ok(!text.includes('/support'), 'a successful check must not point at support');
+    assert.ok(!text.includes('t.me/Olayemi05'), 'a successful check must not carry the support link');
+  });
+
+  it('/support answers with the link and never counts on the check counter', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(update('/support'), client, fakeDexEmpty(), path, fakeRug(), fakeJupInfo());
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0]!.text, SUPPORT_TEXT);
+      assert.equal(readStats(path).checks, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('an unknown mint gets the not-found reply with the support line', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(
+        update('7tTKc4aSsiYzQVcusCrANqNwHd6nKXqQTc4pDp84pump'),
+        client,
+        fakeDexEmpty(),
+        path,
+        fakeRug(),
+        fakeJupInfo(),
+      );
+      assert.equal(sent.length, 2);
+      assert.ok(sent[1]!.text.includes(SUPPORT_LINE), sent[1]!.text);
+      assert.equal(readStats(path).checks, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a Dexscreener error reply carries the support line and does not count', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(
+        update('7jHGjfwer6d7eMjvPuHJdxpRxsQk7TDZ7BxVyHEFpump'),
+        client,
+        fakeDexError(),
+        path,
+        fakeRug(),
+        fakeJupInfo(),
+      );
+      assert.equal(sent.length, 2);
+      assert.ok(sent[1]!.text.includes("couldn't check that token just now"), sent[1]!.text);
+      assert.ok(sent[1]!.text.includes(SUPPORT_LINE), sent[1]!.text);
+      assert.equal(readStats(path).checks, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('/help and /start mention /support', async () => {
+    const { dir, path } = tmpStatsPath();
+    try {
+      const { sent, client } = fakeTelegram();
+      await handleUpdate(update('/help'), client, fakeDexEmpty(), path, fakeRug(), fakeJupInfo());
+      assert.equal(sent.length, 1);
+      assert.ok(sent[0]!.text.includes('/support'), sent[0]!.text);
+      sent.length = 0;
+      await handleUpdate(update('/start'), client, fakeDexEmpty(), path, fakeRug(), fakeJupInfo());
+      assert.equal(sent.length, 1);
+      assert.ok(sent[0]!.text.includes('/support'), sent[0]!.text);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
