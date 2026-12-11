@@ -9,7 +9,7 @@
 // (a token's all-time high, its launch market cap) is never guessed.
 
 import type { PairFacts } from './dexscreener.ts';
-import { SCORE_MODEL, type TokenScore } from './score.ts';
+import { SCORE_MODEL, type TokenScore, type Verdict } from './score.ts';
 
 const usd = (n: number): string => `$${Math.round(n).toLocaleString('en-US')}`;
 
@@ -32,6 +32,67 @@ const VERDICT_SUMMARY = {
 export const CHECKING_TEXT =
   "On it — I'm pulling the numbers on that token now. Give me a moment and your read will be right here.";
 
+/** Sent the moment a /new feed starts, so the user knows the bot heard them before the launches come back. */
+export const NEW_CHECKING_TEXT =
+  "🆕 Pulling the newest Solana launches — give me a moment and they'll be right here.";
+
+/** When the newest-launches feed itself doesn't answer. */
+export const LAUNCHES_ERROR_TEXT =
+  "I couldn't pull the newest launches just now — Dexscreener didn't answer me. Give it a minute and try /new again.";
+
+/** When the feed answers but lists no Solana token at all. */
+export const LAUNCHES_EMPTY_TEXT =
+  "No new Solana launches with a Dexscreener profile right now — try /new again in a bit.";
+
+/** One entry in a /new feed: a scored token, or one with no pool yet. */
+export type LaunchEntry =
+  | {
+      kind: 'scored';
+      name: string;
+      symbol: string;
+      mint: string;
+      priceUsd: number | null;
+      liquidityUsd: number;
+      score: number;
+      verdict: Verdict;
+    }
+  | { kind: 'fallback'; mint: string; priceUsd: number | null; liquidityUsd: number | null };
+
+/**
+ * The /new feed: one compact read per launch — name, score and verdict,
+ * price and liquidity, and the mint on its own line so it can be pasted
+ * for a full /check. A token with no pool yet gets "no pool yet" and no
+ * score, never an invented one. The coverage limit is stated every time:
+ * these are the newest tokens WITH a Dexscreener profile, not literally
+ * every new launch.
+ */
+export function launchesMessage(entries: LaunchEntry[]): string {
+  if (entries.length === 0) {
+    return "I found the newest launches, but I couldn't read any of them just now — give it a minute and try /new again.";
+  }
+  const lines: string[] = [];
+  lines.push('🆕 Newest Solana launches');
+  lines.push('');
+  entries.forEach((entry, i) => {
+    if (entry.kind === 'scored') {
+      lines.push(`${i + 1}. ${entry.name} (${entry.symbol}) — ${entry.score}/100 · ${VERDICT_LINE[entry.verdict]}`);
+      const priceBit = entry.priceUsd === null ? 'price unknown' : `💲 ${fmtPrice(entry.priceUsd)}`;
+      lines.push(`   ${priceBit} · 💧 ${usd(entry.liquidityUsd)}`);
+    } else {
+      const priceBit = entry.priceUsd === null ? 'no price listed yet' : `💲 ${fmtPrice(entry.priceUsd)}`;
+      const liqBit = entry.liquidityUsd === null ? '' : ` · 💧 ${usd(entry.liquidityUsd)}`;
+      lines.push(`${i + 1}. No pool yet — ${priceBit}${liqBit}`);
+    }
+    lines.push(`   ${entry.mint}`);
+  });
+  lines.push('');
+  lines.push(
+    'These are the newest tokens with a Dexscreener profile — not every new launch, just the ones Dexscreener lists. Paste any mint above for a full /check.',
+  );
+  const text = lines.join('\n');
+  return text.length > 4000 ? `${text.slice(0, 3997)}...` : text;
+}
+
 export const START_TEXT = [
   "👋 Hi, I'm Radar Bot. I read new Solana tokens and give you a proper, plain-English take on them — what's solid, what's shaky, and why.",
   '',
@@ -40,6 +101,8 @@ export const START_TEXT = [
   '',
   "Or just paste a Solana mint address, a pair address, or a Dexscreener link on its own — no command needed, and I'll check it straight away.",
   '',
+  'Or type /new to see the newest Solana launches.',
+  '',
   'Type /help any time to see everything I can do.',
 ].join('\n');
 
@@ -47,6 +110,7 @@ export const HELP_TEXT = [
   "Here's what I can do for you:",
   '',
   '/check <mint address> — a full read on a Solana token: my score, the reasons behind it, and what trading looked like over the last 24 hours.',
+  '/new — the 5 newest Solana launches, each with a quick read and the mint to paste for a full check.',
   '/start — a quick hello, and how to use me.',
   '/help — this list.',
   '',
