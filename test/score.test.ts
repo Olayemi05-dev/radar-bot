@@ -400,6 +400,54 @@ describe('bestSolanaPair pair-address fallback', () => {
   });
 });
 
+describe('DexscreenerClient retry', () => {
+  const mint = 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263';
+
+  it('retries once after a network failure and then answers', async () => {
+    let calls = 0;
+    const fetchImpl = (async () => {
+      calls += 1;
+      if (calls === 1) throw new Error('fetch failed');
+      return {
+        ok: true,
+        json: async () => ({ schemaVersion: '1.0.0', pairs: [dexPair()] }),
+      } as Response;
+    }) as typeof fetch;
+    const dex = new DexscreenerClient(fetchImpl, 10_000, 10);
+    const facts = await dex.bestSolanaPair(mint);
+    assert.ok(facts !== null);
+    assert.equal(calls, 2);
+  });
+
+  it('gives up after the retry when the network stays down', async () => {
+    let calls = 0;
+    const fetchImpl = (async () => {
+      calls += 1;
+      throw new Error('fetch failed');
+    }) as typeof fetch;
+    const dex = new DexscreenerClient(fetchImpl, 10_000, 10);
+    await assert.rejects(
+      dex.bestSolanaPair(mint),
+      (err: unknown) => err instanceof DexscreenerError && /could not reach Dexscreener/.test(err.message),
+    );
+    assert.equal(calls, 2);
+  });
+
+  it('does not retry an HTTP error answer', async () => {
+    let calls = 0;
+    const fetchImpl = (async () => {
+      calls += 1;
+      return { ok: false, status: 500, json: async () => ({}) } as Response;
+    }) as typeof fetch;
+    const dex = new DexscreenerClient(fetchImpl, 10_000, 10);
+    await assert.rejects(
+      dex.bestSolanaPair(mint),
+      (err: unknown) => err instanceof DexscreenerError && /answered 500/.test(err.message),
+    );
+    assert.equal(calls, 1);
+  });
+});
+
 describe('tradesLine', () => {
   it('says more people buying when buys dominate', () => {
     const line = tradesLine(facts({ buys24h: 1240, sells24h: 890 }));
@@ -518,7 +566,7 @@ describe('client-side timeouts', () => {
   }
 
   it('aborts a Dexscreener fetch that hangs past the timeout', async () => {
-    const dex = new DexscreenerClient(hangingFetch(), 50);
+    const dex = new DexscreenerClient(hangingFetch(), 50, 10);
     const started = Date.now();
     await assert.rejects(
       dex.bestSolanaPair('DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263'),
